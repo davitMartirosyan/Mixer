@@ -317,6 +317,10 @@ def self_test(report_path: str | None = None, timeout: float = 900.0) -> int:
         src = tmp / "tone.wav"
         sf.write(src, np.stack([tone, tone], 1).astype(np.float32), sr)
         lines.append(f"ffmpeg: {find_ffmpeg()}")
+        from transpose import pitch_shift
+
+        shifted = pitch_shift(np.stack([tone, tone], 1).astype(np.float32), sr, 3)
+        lines.append(f"pitch shift +3 st: {shifted.shape} rms={float(np.sqrt(np.mean(shifted ** 2))):.3f}")
         out = tmp / "out"
         out.mkdir()
         ctx = mp.get_context("spawn")

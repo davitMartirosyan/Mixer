@@ -125,6 +125,12 @@ class AudioEngine:
         self.vocal_solo = False
         self.inst_solo = False
 
+        # Optional pitch-shifted copy of the stems (see transpose.py):
+        # (vocals, inst, start_frame, end_frame). Outside that range the
+        # originals play. Source changes are crossfaded over one block.
+        self._variant: tuple[np.ndarray, np.ndarray, int, int] | None = None
+        self._last_source: tuple | None = None
+
         # Gains actually applied on the previous block (for ramping)
         self._applied = np.zeros(3, dtype=np.float32)
 
@@ -191,6 +197,8 @@ class AudioEngine:
             self._playing = False
             self._pause_pending = False
             self._track = (vocals, inst)
+            self._variant = None
+            self._last_source = None
             self._pos = 0
             self._seek_to = None
             self.finished = False
@@ -200,9 +208,24 @@ class AudioEngine:
         with self._lock:
             self._playing = False
             self._track = None
+            self._variant = None
+            self._last_source = None
             self._pos = 0
             self._seek_to = None
         self.rms[:] = 0.0
+
+    def set_variant(self, vocals: np.ndarray | None, inst: np.ndarray | None = None, start: int = 0) -> None:
+        """Swap in pitch-shifted stems (or None for the originals) without
+        touching the play position or play/pause state."""
+        if vocals is None:
+            self._variant = None
+        else:
+            self._variant = (vocals, inst, int(start), int(start) + len(vocals))
+
+    def variant_covers_position(self) -> bool:
+        variant = self._variant
+        pos = int(self.position * self.samplerate)
+        return variant is not None and variant[2] <= pos < variant[3]
 
     @property
     def track(self) -> tuple[np.ndarray, np.ndarray] | None:
@@ -321,8 +344,23 @@ class AudioEngine:
             gv, gi, gm = (start[k] + (target[k] - start[k]) * ramp for k in range(3))
         self._applied = target
 
-        v = vocals[pos:pos + n] * gv
-        i = inst[pos:pos + n] * gi
+        source = self._variant
+        if source is not None and not (source[2] <= pos and pos + n <= source[3]):
+            source = None
+        sv, si = self._read(source, vocals, inst, pos, n)
+        last = self._last_source
+        if last is not source:
+            if last is not None and not (last[2] <= pos and pos + n <= last[3]):
+                last = None
+            if last is not source:   # crossfade old -> new source over this block
+                ov, oi = self._read(last, vocals, inst, pos, n)
+                fade = (np.arange(1, n + 1, dtype=np.float32) / n)[:, None]
+                sv = ov + (sv - ov) * fade
+                si = oi + (si - oi) * fade
+            self._last_source = source
+
+        v = sv * gv
+        i = si * gi
         mix = soft_clip((v + i) * gm)
 
         outdata[:n] = mix
@@ -341,3 +379,10 @@ class AudioEngine:
         elif self._pos >= len(vocals):
             self._playing = False
             self.finished = True
+
+    @staticmethod
+    def _read(source, vocals, inst, pos, n):
+        if source is None:
+            return vocals[pos:pos + n], inst[pos:pos + n]
+        off = pos - source[2]
+        return source[0][off:off + n], source[1][off:off + n]

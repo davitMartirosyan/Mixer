@@ -50,6 +50,13 @@ QPushButton#primary:disabled {{ background: #23424d; color: #5e7d88; }}
 QPushButton#danger:hover {{ border-color: #ff5d6c; color: #ff8d97; }}
 QPushButton#preset {{ padding: 9px 12px; text-align: left; }}
 QPushButton#preset:checked {{ border-color: {ACCENT}; color: {ACCENT}; background: #172630; }}
+QPushButton#keyStep {{ min-width: 34px; max-width: 34px; min-height: 32px; padding: 0; font-size: 17px; }}
+QPushButton#keyReadout {{
+    min-height: 32px; padding: 0 6px; background: #0c0e12; border-color: #2c313c;
+    font-family: "Consolas", "SF Mono", "Menlo", "DejaVu Sans Mono", monospace; font-size: 15px;
+}}
+QPushButton#keyReadout[shifted="true"] {{ color: {ACCENT}; border-color: {ACCENT}; }}
+#keyStatus {{ color: {ACCENT}; font-size: 11px; }}
 QPushButton#transport {{ min-width: 44px; min-height: 36px; font-size: 15px; padding: 4px 12px; }}
 QPushButton#play {{
     min-width: 58px; min-height: 42px; font-size: 18px; border-radius: 21px;

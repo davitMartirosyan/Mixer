@@ -24,11 +24,16 @@ export step: just load, split, and sing.
   0–150% fader with a % / dB readout (double-click resets it to 100%) and a
   stereo LED VU meter with peak hold. Vocals and Instrumental also have
   **Mute** and **Solo**.
+- **Key / Transpose:** shift the song from −6 to +6 semitones without changing
+  the tempo (Spotify's [pedalboard](https://github.com/spotify/pedalboard)).
+  The new key starts playing in about a second, and keys you've already used
+  switch instantly. Use the − / + buttons, `[` `]` or `↓` `↑`, and click the
+  readout to go back to the original key. Loading a new song resets the key to 0.
 - **Presets:** `Original`, `Minus (No Vocals)` and `Vocals Only`.
 - **Transport:** Play/Pause, Stop, −5s / +5s, and a clickable, draggable
   waveform with elapsed and total time.
 - **Shortcuts:** `Space` plays or pauses, `M` mutes the vocals, `←`/`→` jump
-  5 s, and `Ctrl/Cmd+O` opens a file. Press `Esc` to leave the link box.
+  5 s, `[`/`]` or `↓`/`↑` change the key, and `Ctrl/Cmd+O` opens a file. Press `Esc` to leave the link box.
 - **Update banner:** on startup the app checks GitHub Releases in the
   background and shows a small banner when a newer version is out.
 
@@ -86,6 +91,7 @@ new app over the old one. Your cached songs are kept.
 | `config.py` | `APP_VERSION`, `GITHUB_REPO`, audio constants, OS-standard cache folder. |
 | `audio_engine.py` | `sounddevice.OutputStream` callback mixes `(vocals·gV + inst·gI)·gM` and applies a soft clipper. Gains ramp across each ~10 ms block, so faders, mute/solo and presets respond instantly without clicks. The callback also computes RMS and peak levels for the meters. |
 | `splitter.py` | `SplitJob` (`QThread`): runs yt-dlp → Demucs → cache → loads the stems. Demucs runs in a child process, so **Cancel** stops it at once. It picks CUDA → MPS (Apple Silicon) → CPU and falls back to CPU if the GPU fails. |
+| `transpose.py` | Pitch shifting on a background thread. It shifts a window around the playhead first, then the whole song, and swaps buffers in the engine without moving the playhead. Keeps an LRU cache of shifted pairs per key. |
 | `updater.py` | Asynchronous GitHub "latest release" check; fails silently. |
 | `ui/mixer_window.py` | Main window, drag & drop, shortcuts, job wiring, 60 FPS meter timer. |
 | `ui/widgets.py` | Dark QSS theme, custom-painted VU meters, faders, channel strips and waveform. |

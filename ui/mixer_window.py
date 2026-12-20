@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QFrame, QHB
 import config
 from audio_engine import INST, MASTER, VOCALS, AudioEngine
 from splitter import SplitJob, StemCache
+from transpose import MAX_SEMITONES, MIN_SEMITONES, Transposer, format_semitones
 from ui.widgets import (DARK_QSS, INST_COLOR, MASTER_COLOR, VOCAL_COLOR, ChannelStrip, WaveformView,
                         compute_envelope, format_time)
 from updater import UpdateChecker
@@ -37,12 +38,16 @@ class MixerWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(config.APP_NAME)
-        self.setMinimumSize(880, 640)
+        self.setMinimumSize(900, 700)
         self.resize(1040, 720)
         self.setAcceptDrops(True)
         self.setStyleSheet(DARK_QSS)
 
         self.engine = AudioEngine()
+        self.transposer = Transposer(self.engine, self)
+        self.transposer.busyChanged.connect(self._on_key_busy)
+        self.transposer.keyApplied.connect(self._update_key_ui)
+        self.transposer.failed.connect(lambda msg: self._set_status(msg, error=True))
         self.cache = StemCache()
         self.cache.clean_work()
         self.job: SplitJob | None = None
@@ -180,6 +185,32 @@ class MixerWindow(QMainWindow):
         pl = QVBoxLayout(presets)
         pl.setContentsMargins(12, 12, 12, 12)
         pl.setSpacing(8)
+        ktitle = QLabel("KEY / TRANSPOSE")
+        ktitle.setObjectName("stripTitle")
+        ktitle.setAlignment(Qt.AlignCenter)
+        pl.addWidget(ktitle)
+        krow = QHBoxLayout()
+        krow.setSpacing(6)
+        self.key_down_btn = _button("−", "keyStep", "Key down one semitone  ( [  or  ↓ )")
+        self.key_up_btn = _button("+", "keyStep", "Key up one semitone  ( ]  or  ↑ )")
+        self.key_readout = _button("0 st", "keyReadout", "Click to reset to the original key")
+        self.key_down_btn.clicked.connect(lambda: self.transpose_step(-1))
+        self.key_up_btn.clicked.connect(lambda: self.transpose_step(1))
+        self.key_readout.clicked.connect(lambda: self.transpose_to(0))
+        krow.addWidget(self.key_down_btn)
+        krow.addWidget(self.key_readout, 1)
+        krow.addWidget(self.key_up_btn)
+        pl.addLayout(krow)
+        self.key_status = QLabel("")
+        self.key_status.setObjectName("keyStatus")
+        self.key_status.setAlignment(Qt.AlignCenter)
+        self.key_status.setFixedHeight(16)
+        pl.addWidget(self.key_status)
+        self._spinner_frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+        self._spinner_i = 0
+        self._key_busy_msg = ""
+        pl.addSpacing(6)
+
         ptitle = QLabel("QUICK PRESETS")
         ptitle.setObjectName("stripTitle")
         ptitle.setAlignment(Qt.AlignCenter)
@@ -194,8 +225,7 @@ class MixerWindow(QMainWindow):
             pl.addWidget(btn)
             self.preset_btns[key] = btn
         pl.addStretch(1)
-        hint = QLabel("Shortcuts\nSpace  play / pause\nM  mute vocals\n← / →  jump 5 s\n\n"
-                      "Double-click a fader\nto reset it to 100 %.")
+        hint = QLabel("Space play · M mute vocals\n← → jump 5 s\n[ ] or ↓ ↑ change key\nDouble-click a fader to reset")
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         pl.addWidget(hint)
@@ -258,6 +288,10 @@ class MixerWindow(QMainWindow):
         sc(Qt.Key_Left, lambda: self.engine.jump(-config.SEEK_STEP_SECONDS))
         sc(Qt.Key_Right, lambda: self.engine.jump(config.SEEK_STEP_SECONDS))
         sc(QKeySequence.Open, self._browse)
+        sc(Qt.Key_BracketLeft, lambda: self.transpose_step(-1))
+        sc(Qt.Key_BracketRight, lambda: self.transpose_step(1))
+        sc(Qt.Key_Down, lambda: self.transpose_step(-1))
+        sc(Qt.Key_Up, lambda: self.transpose_step(1))
 
     def eventFilter(self, obj, event):
         # Escape leaves the URL box so Space / M work again
@@ -308,6 +342,32 @@ class MixerWindow(QMainWindow):
         for key, btn in self.preset_btns.items():
             btn.setChecked(state[key])
 
+    # ============================================================== transpose
+    def transpose_step(self, delta: int) -> None:
+        self.transpose_to(self.transposer.semitones + delta)
+
+    def transpose_to(self, semitones: int) -> None:
+        if not self.engine.has_track:
+            return
+        self.transposer.request(semitones)
+        self._update_key_ui()
+
+    def _update_key_ui(self, *_args) -> None:
+        st = self.transposer.semitones
+        self.key_readout.setText(format_semitones(st))
+        self.key_readout.setProperty("shifted", st != 0)
+        self.key_readout.style().unpolish(self.key_readout)
+        self.key_readout.style().polish(self.key_readout)
+        loaded = self.engine.has_track
+        self.key_down_btn.setEnabled(loaded and st > MIN_SEMITONES)
+        self.key_up_btn.setEnabled(loaded and st < MAX_SEMITONES)
+        self.key_readout.setEnabled(loaded)
+
+    def _on_key_busy(self, busy: bool, message: str) -> None:
+        self._key_busy_msg = message if busy else ""
+        if not busy:
+            self.key_status.setText("")
+
     # ============================================================== transport
     def toggle_play(self) -> None:
         if not self.engine.has_track:
@@ -337,6 +397,9 @@ class MixerWindow(QMainWindow):
             pos, dur = self.engine.position, self.engine.duration
             self.time_label.setText(format_time(pos))
             self.waveform.set_fraction(pos / dur if dur else 0.0)
+        if self._key_busy_msg:
+            self._spinner_i = (self._spinner_i + 1) % (len(self._spinner_frames) * 4)
+            self.key_status.setText(f"{self._spinner_frames[self._spinner_i // 4]}  {self._key_busy_msg}")
         playing = self.engine.is_playing
         label = "❚❚" if playing else "▶"
         if self.play_btn.text() != label:
@@ -438,6 +501,7 @@ class MixerWindow(QMainWindow):
         if answer != QMessageBox.Yes:
             return
         self.engine.unload()
+        self.transposer.clear()
         self.cache.clear()
         self.current_key = None
         self.waveform.set_envelopes(None, None, 0)
@@ -482,6 +546,7 @@ class MixerWindow(QMainWindow):
 
     def _on_ready(self, entry, vocals, inst) -> None:
         self.engine.load_arrays(vocals, inst)
+        self.transposer.set_track(entry.key)
         self.current_key = entry.key
         self.title_label.setText(entry.title)
         self.waveform.set_envelopes(compute_envelope(vocals), compute_envelope(inst), self.engine.duration)
@@ -525,6 +590,8 @@ class MixerWindow(QMainWindow):
     def _set_track_loaded(self, loaded: bool) -> None:
         for w in (self.play_btn, self.stop_btn, self.back_btn, self.fwd_btn):
             w.setEnabled(loaded)
+        if hasattr(self, "transposer"):
+            self._update_key_ui()
         if not loaded:
             self.total_label.setText("0:00")
             self.time_label.setText("0:00")
@@ -546,6 +613,7 @@ class MixerWindow(QMainWindow):
             self.job.cancel()
             self.job.wait(5000)
         self.meter_timer.stop()
+        self.transposer.shutdown()
         self.engine.close()
         if self.updater.isRunning():
             self.updater.wait(1000)

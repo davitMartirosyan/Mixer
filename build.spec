@@ -14,7 +14,7 @@ block_cipher = None
 datas, binaries, hiddenimports = [], [], []
 
 # Packages that load files / submodules dynamically
-for pkg in ("demucs", "julius", "openunmix", "einops", "omegaconf", "yt_dlp", "imageio_ffmpeg"):
+for pkg in ("demucs", "julius", "openunmix", "einops", "omegaconf", "yt_dlp", "imageio_ffmpeg", "pedalboard"):
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b
