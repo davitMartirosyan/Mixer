@@ -1,0 +1,14 @@
+# GUI
+PySide6>=6.6,<7
+# Real-time audio
+sounddevice>=0.4.6
+soundfile>=0.12
+numpy>=1.24,<3
+# Vocal separation (PyTorch is pulled in by demucs; see README for GPU builds)
+demucs==4.0.1
+torch>=2.1
+torchaudio>=2.1
+# URL download + bundled ffmpeg
+yt-dlp>=2024.10.22
+imageio-ffmpeg>=0.5
+certifi

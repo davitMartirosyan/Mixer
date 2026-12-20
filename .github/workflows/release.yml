@@ -1,0 +1,130 @@
+name: Build & Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional tag to publish a release for (e.g. v1.0.1). Leave empty to only build artifacts."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: windows-x64
+            torch_index: https://download.pytorch.org/whl/cpu
+          - os: macos-latest
+            label: macos-arm64
+            torch_index: ""
+          - os: ubuntu-latest
+            label: linux-x64
+            torch_index: https://download.pytorch.org/whl/cpu
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Resolve version
+        id: ver
+        run: |
+          REF="${{ github.event.inputs.tag || github.ref_name }}"
+          if [[ "$REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            VERSION="${REF#v}"
+          else
+            VERSION="$(python -c 'import config; print(config.APP_VERSION)')"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          python - "$VERSION" <<'PY'
+          import re, sys
+          path = "config.py"
+          text = open(path, encoding="utf-8").read()
+          text = re.sub(r'^APP_VERSION = ".*"', f'APP_VERSION = "{sys.argv[1]}"', text, flags=re.M)
+          if "OWNER/REPO" in text:
+              import os
+              text = text.replace('"OWNER/REPO"', f'"{os.environ["GITHUB_REPOSITORY"]}"', 1)
+          open(path, "w", encoding="utf-8").write(text)
+          PY
+          grep -E '^(APP_VERSION|GITHUB_REPO) =' config.py
+
+      - name: Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libportaudio2 libsndfile1 libegl1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 \
+            libxcb-keysyms1 libxcb-shape0 libxcb-xinerama0 libxcb-randr0 libxcb-render-util0 libxcb-image0
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip wheel
+          if [ -n "${{ matrix.torch_index }}" ]; then
+            # CPU wheels keep the download small (CUDA builds exceed GitHub's 2 GB asset limit)
+            pip install torch torchaudio --index-url "${{ matrix.torch_index }}"
+          fi
+          pip install -r requirements.txt
+          pip install "pyinstaller>=6.6" pillow
+
+      - name: Smoke test imports
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -c "import config, updater, splitter, ui.widgets; import demucs.apply, demucs.pretrained, yt_dlp, imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())"
+
+      - name: Build with PyInstaller
+        run: pyinstaller --noconfirm --clean build.spec
+
+      - name: Package
+        id: pkg
+        run: |
+          NAME="VocalMixer-${{ steps.ver.outputs.version }}-${{ matrix.label }}"
+          mkdir -p release
+          case "${{ runner.os }}" in
+            Windows)
+              7z a -tzip "release/$NAME.zip" ./dist/VocalMixer/* > /dev/null ;;
+            macOS)
+              codesign --force --deep --sign - dist/VocalMixer.app || true
+              ditto -c -k --sequesterRsrc --keepParent dist/VocalMixer.app "release/$NAME.zip" ;;
+            Linux)
+              tar -C dist -czf "release/$NAME.tar.gz" VocalMixer ;;
+          esac
+          ls -lh release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VocalMixer-${{ matrix.label }}
+          path: release/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: Vocal Mixer ${{ github.event.inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: release/*

@@ -1,0 +1,171 @@
+# Vocal Mixer
+
+A native desktop app (Windows, macOS, Linux) for singers: drop in a song or paste a
+YouTube link, and it splits the track into **Vocals** and **Instrumental** with
+[Demucs](https://github.com/facebookresearch/demucs) (`htdemucs`). You then mix
+the two live on studio-style faders. There's no browser, no web server, and no
+export step: just load, split, and sing.
+
+![icon](assets/icon.png)
+
+## Features
+
+- **Drop or paste:** drag `.mp3 .wav .m4a .flac .ogg` files anywhere on the
+  window, use **Browse File**, or paste any `yt-dlp`-supported link and press
+  **Split & Load**. You can also drag a link from your browser.
+- **Background processing:** downloading and splitting run off the UI thread,
+  with live status (`Downloading…` → `Splitting vocals…` → `Ready`), a progress
+  bar and a **Cancel** button.
+- **Instant replays:** separated stems are cached (keyed by file hash or by
+  video id), so a song you've split before loads in about a second. The
+  **Recent** list switches between cached songs, and **Clear Cache** frees
+  the disk space.
+- **Real-time mixer:** Vocals, Instrumental and Master strips. Each has a
+  0–150% fader with a % / dB readout (double-click resets it to 100%) and a
+  stereo LED VU meter with peak hold. Vocals and Instrumental also have
+  **Mute** and **Solo**.
+- **Presets:** `Original`, `Minus (No Vocals)` and `Vocals Only`.
+- **Transport:** Play/Pause, Stop, −5s / +5s, and a clickable, draggable
+  waveform with elapsed and total time.
+- **Shortcuts:** `Space` plays or pauses, `M` mutes the vocals, `←`/`→` jump
+  5 s, and `Ctrl/Cmd+O` opens a file. Press `Esc` to leave the link box.
+- **Update banner:** on startup the app checks GitHub Releases in the
+  background and shows a small banner when a newer version is out.
+
+## Download & install
+
+Get the latest version from the
+**[Releases page](https://github.com/davitMartirosyan/Mixer/releases/latest)**.
+You don't need Python, FFmpeg or anything else. Pick the file for your computer:
+
+| Your computer | File to download |
+| --- | --- |
+| Windows 10/11 (64-bit) | `VocalMixer-<version>-windows-x64.zip` |
+| Mac with Apple Silicon (M1 or newer) | `VocalMixer-<version>-macos-arm64.zip` |
+| Linux (64-bit) | `VocalMixer-<version>-linux-x64.tar.gz` |
+
+**Windows**
+1. Right-click the zip and choose **Extract All…**. The app won't run from
+   inside the zip.
+2. Open the extracted folder and double-click **VocalMixer.exe**. You can
+   right-click it and choose **Send to → Desktop (create shortcut)**.
+3. If SmartScreen says "Windows protected your PC", click **More info →
+   Run anyway**. This appears because the app isn't code-signed.
+
+**macOS**
+1. Double-click the zip to unpack **VocalMixer.app**, then drag it into
+   **Applications**.
+2. The first time, **right-click the app → Open → Open**. The app isn't
+   notarized by Apple. If macOS says the app "is damaged", run this in
+   Terminal: `xattr -cr /Applications/VocalMixer.app`
+
+**Linux**
+```bash
+tar -xzf VocalMixer-*-linux-x64.tar.gz
+./VocalMixer/VocalMixer
+```
+
+The first song you split downloads the AI model (about 80 MB) once. After
+that, splitting works offline.
+
+**Updating:** when a new version is out, a banner with an **Update Available**
+button appears at the top of the app. Click it, download the new file and
+replace the old folder or app. Your cached songs are kept.
+
+## How it works
+
+| Module | Role |
+| --- | --- |
+| `main.py` | Entry point (`multiprocessing.freeze_support()` so frozen builds can spawn the separation process). |
+| `config.py` | `APP_VERSION`, `GITHUB_REPO`, audio constants, OS-standard cache folder. |
+| `audio_engine.py` | `sounddevice.OutputStream` callback mixes `(vocals·gV + inst·gI)·gM` and applies a soft clipper. Gains ramp across each ~10 ms block, so faders, mute/solo and presets respond instantly without clicks. The callback also computes RMS and peak levels for the meters. |
+| `splitter.py` | `SplitJob` (`QThread`): runs yt-dlp → Demucs → cache → loads the stems. Demucs runs in a child process, so **Cancel** stops it at once. It picks CUDA → MPS (Apple Silicon) → CPU and falls back to CPU if the GPU fails. |
+| `updater.py` | Asynchronous GitHub "latest release" check; fails silently. |
+| `ui/mixer_window.py` | Main window, drag & drop, shortcuts, job wiring, 60 FPS meter timer. |
+| `ui/widgets.py` | Dark QSS theme, custom-painted VU meters, faders, channel strips and waveform. |
+
+FFmpeg comes from `imageio-ffmpeg` (`imageio_ffmpeg.get_ffmpeg_exe()`), so nobody
+has to install it. If that copy can't be found, the app uses a system `ffmpeg`.
+
+Cache locations:
+
+- **Windows:** `%LOCALAPPDATA%\VocalMixer\Cache`
+- **macOS:** `~/Library/Caches/VocalMixer`
+- **Linux:** `~/.cache/vocalmixer`
+
+The first split downloads the `htdemucs` model weights (~80 MB) into the PyTorch
+hub cache. After that, splitting works offline.
+
+## Run from source
+
+You need Python 3.11.
+
+```bash
+# macOS / Linux
+./run.sh            # creates .venv, installs requirements, launches the app
+
+# Windows
+run.bat
+```
+
+Or set it up by hand:
+
+```bash
+python3.11 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+python main.py [optional-file-or-url]
+```
+
+**Linux:** install PortAudio once with `sudo apt install libportaudio2`. Built
+releases already include it.
+
+**NVIDIA GPU (Windows/Linux):** for much faster splitting, install a CUDA build of
+PyTorch before the requirements, e.g.
+`pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu124`.
+Apple Silicon Macs use the GPU (MPS) automatically.
+
+## Build standalone apps
+
+```bash
+pip install -r requirements.txt pyinstaller pillow
+pyinstaller --noconfirm build.spec
+```
+
+The output is `dist/VocalMixer/` (Windows/Linux) or `dist/VocalMixer.app` (macOS).
+The build bundles Python, Qt, PyTorch/Demucs, yt-dlp, FFmpeg and PortAudio, so
+end users don't need to install anything.
+
+### Automated releases (GitHub Actions)
+
+`.github/workflows/release.yml` builds Windows, macOS (Apple Silicon) and
+Linux packages on `windows-latest`, `macos-latest` and `ubuntu-latest`.
+
+1. `GITHUB_REPO` in `config.py` points to this repository, so the in-app
+   update checker reads its Releases. The repository must be **public** so
+   users can download releases and the checker can see them.
+2. Push a version tag:
+   ```bash
+   git tag v1.0.0 && git push origin v1.0.0
+   ```
+3. The workflow stamps the tag's version into `APP_VERSION`, builds all three
+   packages and attaches them to a GitHub Release. You can also start it by
+   hand from the **Actions** tab (`workflow_dispatch`). Leave the tag empty to
+   only produce downloadable artifacts.
+
+The CI builds use the CPU build of PyTorch on Windows and Linux, because CUDA
+builds are over GitHub's 2 GB release-asset limit. For GPU speed on NVIDIA,
+build locally with a CUDA PyTorch installed.
+
+**macOS note:** the app is ad-hoc signed, not notarized. The first time,
+right-click the app and choose **Open**, or run
+`xattr -cr /Applications/VocalMixer.app`.
+
+## Troubleshooting
+
+- **"Could not open audio output":** check that an output device is
+  connected and not held exclusively by another app. The engine tries
+  44.1 kHz first, then the device's native rate.
+- **Splitting is slow:** on CPU, expect roughly 0.5–2× the song's length,
+  depending on the machine. A GPU is many times faster.
+- **A link fails:** yt-dlp has to keep up with the sites. Update it with
+  `pip install -U yt-dlp`, or download a new release of the app.
