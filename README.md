@@ -40,37 +40,43 @@ You don't need Python, FFmpeg or anything else. Pick the file for your computer:
 
 | Your computer | File to download |
 | --- | --- |
-| Windows 10/11 (64-bit) | `VocalMixer-<version>-windows-x64.zip` |
-| Mac with Apple Silicon (M1 or newer) | `VocalMixer-<version>-macos-arm64.zip` |
-| Linux (64-bit) | `VocalMixer-<version>-linux-x64.tar.gz` |
+| Windows 10/11 (64-bit) | `VocalMixer-<version>-windows-x64-setup.exe` |
+| Mac with Apple Silicon (M1 or newer) | `VocalMixer-<version>-macos-arm64.dmg` |
+| Linux (64-bit) | `VocalMixer-<version>-linux-x86_64.AppImage` |
 
 **Windows**
-1. Right-click the zip and choose **Extract All…**. The app won't run from
-   inside the zip.
-2. Open the extracted folder and double-click **VocalMixer.exe**. You can
-   right-click it and choose **Send to → Desktop (create shortcut)**.
-3. If SmartScreen says "Windows protected your PC", click **More info →
+1. Run **VocalMixer-…-setup.exe**.
+2. If SmartScreen says "Windows protected your PC", click **More info →
    Run anyway**. This appears because the app isn't code-signed.
+3. Follow the installer. You can choose the install folder and whether to add
+   a desktop shortcut. No administrator rights are needed.
+4. Start **Vocal Mixer** from the Start menu. To remove it, go to
+   **Settings → Apps → Installed apps → Vocal Mixer → Uninstall**.
 
 **macOS**
-1. Double-click the zip to unpack **VocalMixer.app**, then drag it into
-   **Applications**.
-2. The first time, **right-click the app → Open → Open**. The app isn't
-   notarized by Apple. If macOS says the app "is damaged", run this in
-   Terminal: `xattr -cr /Applications/VocalMixer.app`
+1. Open the **.dmg** and drag **Vocal Mixer** onto the **Applications**
+   folder shown next to it.
+2. The first time, open Applications, **right-click Vocal Mixer → Open →
+   Open**. The app isn't notarized by Apple. If macOS says the app "is
+   damaged", run this in Terminal:
+   `xattr -cr "/Applications/Vocal Mixer.app"`
+3. To uninstall, drag the app to the Trash.
 
 **Linux**
 ```bash
-tar -xzf VocalMixer-*-linux-x64.tar.gz
-./VocalMixer/VocalMixer
+chmod +x VocalMixer-*-linux-x86_64.AppImage
+./VocalMixer-*-linux-x86_64.AppImage
 ```
+Most file managers also let you double-click the file once it's executable
+(Properties → Permissions → "Allow executing").
 
 The first song you split downloads the AI model (about 80 MB) once. After
 that, splitting works offline.
 
 **Updating:** when a new version is out, a banner with an **Update Available**
-button appears at the top of the app. Click it, download the new file and
-replace the old folder or app. Your cached songs are kept.
+button appears at the top of the app. Click it, download the new installer and
+run it. On Windows it updates the existing install, and on macOS you drag the
+new app over the old one. Your cached songs are kept.
 
 ## How it works
 
@@ -132,6 +138,10 @@ pyinstaller --noconfirm build.spec
 ```
 
 The output is `dist/VocalMixer/` (Windows/Linux) or `dist/VocalMixer.app` (macOS).
+To wrap it in an installer, run `iscc /DAppVersion=1.0.2 installer\windows.iss`
+([Inno Setup 6](https://jrsoftware.org/isinfo.php)) on Windows,
+`installer/build_dmg.sh 1.0.2 release` on macOS, or
+`installer/build_appimage.sh 1.0.2 release` on Linux.
 The build bundles Python, Qt, PyTorch/Demucs, yt-dlp, FFmpeg and PortAudio, so
 end users don't need to install anything.
 
@@ -156,9 +166,9 @@ The CI builds use the CPU build of PyTorch on Windows and Linux, because CUDA
 builds are over GitHub's 2 GB release-asset limit. For GPU speed on NVIDIA,
 build locally with a CUDA PyTorch installed.
 
-**macOS note:** the app is ad-hoc signed, not notarized. The first time,
-right-click the app and choose **Open**, or run
-`xattr -cr /Applications/VocalMixer.app`.
+Each release contains a Windows setup.exe (Inno Setup), a macOS .dmg and a Linux
+AppImage. Before packaging, CI runs a real split inside each packaged app
+(`--self-test`).
 
 ## Troubleshooting
 

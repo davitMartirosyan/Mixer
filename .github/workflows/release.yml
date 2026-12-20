@@ -107,19 +107,22 @@ jobs:
           cat "$REPORT" || echo "no report written"
           exit $CODE
 
-      - name: Package
-        id: pkg
+      - name: Build installer
         run: |
-          NAME="VocalMixer-${{ steps.ver.outputs.version }}-${{ matrix.label }}"
+          VERSION="${{ steps.ver.outputs.version }}"
           mkdir -p release
           case "${{ runner.os }}" in
             Windows)
-              7z a -tzip "release/$NAME.zip" ./dist/VocalMixer/* > /dev/null ;;
+              ISCC="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
+              if [ ! -f "$ISCC" ]; then
+                choco install innosetup -y --no-progress
+              fi
+              "$ISCC" //Q "//DAppVersion=$VERSION" installer/windows.iss ;;
             macOS)
-              codesign --force --deep --sign - dist/VocalMixer.app || true
-              ditto -c -k --sequesterRsrc --keepParent dist/VocalMixer.app "release/$NAME.zip" ;;
+              bash installer/build_dmg.sh "$VERSION" release ;;
             Linux)
-              tar -C dist -czf "release/$NAME.tar.gz" VocalMixer ;;
+              sudo apt-get install -y desktop-file-utils
+              bash installer/build_appimage.sh "$VERSION" release ;;
           esac
           ls -lh release
 
