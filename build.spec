@@ -22,6 +22,10 @@ for pkg in ("demucs", "julius", "openunmix", "einops", "omegaconf", "yt_dlp", "i
 
 datas += collect_data_files("certifi")
 hiddenimports += collect_submodules("demucs")
+# The Demucs checkpoints were pickled with NumPy 1.x and reference the legacy
+# `numpy.core.*` paths. NumPy 2 keeps them as shim modules that nothing imports
+# statically, so PyInstaller would drop them and torch.load would fail.
+hiddenimports += collect_submodules("numpy.core") + collect_submodules("numpy._core")
 hiddenimports += ["sounddevice", "soundfile", "_sounddevice_data", "_soundfile_data", "yaml", "certifi", "dora", "dora.log"]
 
 # imageio-ffmpeg ships a static ffmpeg executable: make sure it is bundled

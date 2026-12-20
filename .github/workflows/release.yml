@@ -3,6 +3,8 @@ name: Build & Release
 on:
   push:
     tags: ["v*.*.*"]
+    branches: [main]          # build + self-test every change (no release)
+    paths-ignore: ["**.md"]
   workflow_dispatch:
     inputs:
       tag:
@@ -88,6 +90,22 @@ jobs:
 
       - name: Build with PyInstaller
         run: pyinstaller --noconfirm --clean build.spec
+
+      - name: Self-test the packaged app (real Demucs split)
+        timeout-minutes: 20
+        run: |
+          case "${{ runner.os }}" in
+            Windows) APP="dist/VocalMixer/VocalMixer.exe" ;;
+            macOS)   APP="dist/VocalMixer.app/Contents/MacOS/VocalMixer" ;;
+            Linux)   APP="dist/VocalMixer/VocalMixer" ;;
+          esac
+          REPORT="$RUNNER_TEMP/selftest.txt"
+          set +e
+          "$APP" --self-test "$REPORT"
+          CODE=$?
+          set -e
+          cat "$REPORT" || echo "no report written"
+          exit $CODE
 
       - name: Package
         id: pkg

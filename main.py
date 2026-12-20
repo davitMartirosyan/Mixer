@@ -44,4 +44,8 @@ def main() -> int:
 
 if __name__ == "__main__":
     multiprocessing.freeze_support()
+    if len(sys.argv) > 1 and sys.argv[1] == "--self-test":
+        from splitter import self_test
+
+        sys.exit(self_test(sys.argv[2] if len(sys.argv) > 2 else None))
     sys.exit(main())

@@ -229,6 +229,8 @@ def _separation_process(src: str, out_dir: str, model_name: str, q) -> None:
         if sys.stdout is None:
             sys.stdout = open(os.devnull, "w")
         os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+        # Official Demucs checkpoints are full pickles (model class + numpy objects)
+        os.environ.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
 
         import soundfile as sf
         import torch
@@ -237,6 +239,13 @@ def _separation_process(src: str, out_dir: str, model_name: str, q) -> None:
         import demucs.apply as dapply
         from demucs.pretrained import get_model
 
+        _orig_load = torch.load
+
+        def _full_load(*args, **kwargs):  # newer torch defaults to weights_only=True
+            kwargs.setdefault("weights_only", False)
+            return _orig_load(*args, **kwargs)
+
+        torch.load = _full_load
         torch.set_num_threads(max(1, os.cpu_count() or 1))
         device = pick_device()
         q.put(("status", f"Loading AI model ({device.upper()})..."))
@@ -286,6 +295,69 @@ def _separation_process(src: str, out_dir: str, model_name: str, q) -> None:
         q.put(("done", {"scale": scale, "duration": len(vocals) / sr}))
     except BaseException as exc:  # report everything to the parent
         q.put(("error", f"{type(exc).__name__}: {exc}"))
+
+
+def self_test(report_path: str | None = None, timeout: float = 900.0) -> int:
+    """Split a few seconds of generated audio through the real pipeline.
+
+    Used by CI on the packaged app (`VocalMixer --self-test report.txt`) to prove
+    that PyTorch, Demucs, the model download and the spawned worker all work.
+    """
+    import tempfile
+
+    import soundfile as sf
+
+    lines: list[str] = []
+    ok = False
+    try:
+        tmp = Path(tempfile.mkdtemp(prefix="vm-selftest-"))
+        sr = config.SAMPLE_RATE
+        t = np.arange(sr * 4) / sr
+        tone = 0.3 * np.sin(2 * np.pi * 220 * t) + 0.2 * np.sin(2 * np.pi * 660 * t) * (t % 0.5 < 0.25)
+        src = tmp / "tone.wav"
+        sf.write(src, np.stack([tone, tone], 1).astype(np.float32), sr)
+        lines.append(f"ffmpeg: {find_ffmpeg()}")
+        out = tmp / "out"
+        out.mkdir()
+        ctx = mp.get_context("spawn")
+        q = ctx.Queue()
+        proc = ctx.Process(target=_separation_process, args=(str(src), str(out), config.DEMUCS_MODEL, q), daemon=True)
+        proc.start()
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                kind, payload = q.get(timeout=1.0)
+            except queue.Empty:
+                if not proc.is_alive():
+                    lines.append(f"worker exited with code {proc.exitcode}")
+                    break
+                continue
+            if kind == "status":
+                lines.append(f"status: {payload}")
+            elif kind == "error":
+                lines.append(f"ERROR: {payload}")
+                break
+            elif kind == "done":
+                vocals, _ = sf.read(out / VOCALS_FILE)
+                inst, _ = sf.read(out / INST_FILE)
+                lines.append(f"done: {payload} vocals={vocals.shape} inst={inst.shape}")
+                ok = len(vocals) > 0 and len(inst) > 0
+                break
+        else:
+            lines.append("ERROR: timed out")
+        if proc.is_alive():
+            proc.terminate()
+        proc.join(timeout=5)
+        shutil.rmtree(tmp, ignore_errors=True)
+    except BaseException as exc:
+        lines.append(f"ERROR: {type(exc).__name__}: {exc}")
+    lines.append("SELF-TEST PASSED" if ok else "SELF-TEST FAILED")
+    text = "\n".join(lines) + "\n"
+    if report_path:
+        Path(report_path).write_text(text, "utf-8")
+    if sys.stdout is not None:
+        print(text, end="")
+    return 0 if ok else 1
 
 
 # ---------------------------------------------------------------------- jobs
