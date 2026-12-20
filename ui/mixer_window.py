@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import QEvent, QPoint, QSettings, Qt, QTimer, QUrl
-from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton,
                                QToolButton, QToolTip, QVBoxLayout, QWidget)
@@ -18,26 +18,12 @@ from transpose import MAX_SEMITONES, MIN_SEMITONES, Transposer, format_semitones
 from ui.widgets import (BASS_COLOR, DRUMS_COLOR, INST_COLOR, MASTER_COLOR, OTHER_COLOR, QSS, TEXT,
                         TEXT_DIM, VOCAL_COLOR, ChannelStrip, SegmentedToggle, WaveformView,
                         compute_envelope, format_time, make_icon, ui_font)
+from i18n import LANGUAGES, language, set_language, tr
 from updater import UpdateChecker
 
 _SILENCE = np.zeros((N_METERS, 2), dtype=np.float32)
 SIMPLE, MULTI = 0, 1
 
-SHORTCUTS_HTML = """
-<div style='font-size:12px'>
-<b>Keyboard shortcuts</b><br><br>
-<table cellspacing='0' cellpadding='3'>
-<tr><td style='color:#8B93A7'>Space</td><td>Play / pause</td></tr>
-<tr><td style='color:#8B93A7'>M</td><td>Mute vocals</td></tr>
-<tr><td style='color:#8B93A7'>← &nbsp;→</td><td>Jump 5 seconds</td></tr>
-<tr><td style='color:#8B93A7'>[ &nbsp;] &nbsp;or &nbsp;↓ &nbsp;↑</td><td>Change key (±1 semitone)</td></tr>
-<tr><td style='color:#8B93A7'>Ctrl/⌘ O</td><td>Open a file</td></tr>
-<tr><td style='color:#8B93A7'>Esc</td><td>Leave the link box</td></tr>
-</table><br>
-<span style='color:#8B93A7'>Double-click a fader to reset it to 100 %.<br>
-Drop audio files or links anywhere on the window.</span>
-</div>
-"""
 
 
 def _button(text: str = "", name: str = "", tip: str = "", icon: str | None = None,
@@ -76,6 +62,8 @@ class MixerWindow(QMainWindow):
         self.setAcceptDrops(True)
         self.setStyleSheet(QSS)
         self.settings = QSettings(config.APP_ID, config.APP_ID)
+        set_language(str(self.settings.value("ui/language", "en")))
+        self._status: tuple = ("key", "hint_start", {}, False)
 
         self.engine = AudioEngine()
         self.transposer = Transposer(self.engine, self)
@@ -94,6 +82,7 @@ class MixerWindow(QMainWindow):
         self.mode = SIMPLE
 
         self._build_ui()
+        self.retranslate()
         self._wire_shortcuts()
         self._refresh_recent()
         self._set_track_loaded(False)
@@ -104,7 +93,7 @@ class MixerWindow(QMainWindow):
         self._apply_mode(saved_mode, remember=False)
 
         if not self.engine.start():
-            self._set_status(self.engine.error or "Audio output unavailable", error=True)
+            self._audio_error()
 
         self.meter_timer = QTimer(self)
         self.meter_timer.setTimerType(Qt.PreciseTimer)
@@ -141,11 +130,12 @@ class MixerWindow(QMainWindow):
         bl = QHBoxLayout(self.banner)
         bl.setContentsMargins(14, 6, 8, 6)
         self.banner_label = QLabel()
-        self.update_btn = _button("Update Available", "primary")
+        self.update_btn = _button("", "primary")
         self._update_url = ""
         self.update_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(self._update_url)))
-        close_btn = _button("✕", tip="Dismiss")
+        self.banner_close = close_btn = _button("✕")
         close_btn.clicked.connect(self.banner.hide)
+        self._update_info: tuple[str, str] | None = None
         bl.addWidget(self.banner_label, 1)
         bl.addWidget(self.update_btn)
         bl.addWidget(close_btn)
@@ -164,23 +154,21 @@ class MixerWindow(QMainWindow):
         link_icon = QLabel()
         link_icon.setPixmap(make_icon("link", TEXT_DIM, 16).pixmap(16, 16))
         self.url_edit = QLineEdit()
-        self.url_edit.setPlaceholderText("Paste a YouTube or song link, or drop a file anywhere…")
         self.url_edit.setClearButtonEnabled(True)
         self.url_edit.returnPressed.connect(self._split_url)
         self.url_edit.installEventFilter(self)
-        self.browse_btn = _button("Open File", tip="Open an audio file  (Ctrl/⌘ O)", icon="folder",
+        self.browse_btn = _button("", icon="folder",
                                   icon_color=TEXT_DIM, icon_size=16)
         self.browse_btn.clicked.connect(self._browse)
         pl.addWidget(link_icon)
         pl.addWidget(self.url_edit, 1)
         pl.addWidget(self.browse_btn)
 
-        self.split_btn = _button("Split", "primary", "Download, split into stems and load")
+        self.split_btn = _button("", "primary")
         self.split_btn.clicked.connect(self._split_url)
 
         self.recent_btn = QToolButton()
         self.recent_btn.setObjectName("ghost")
-        self.recent_btn.setText("Recent")
         self.recent_btn.setIcon(make_icon("clock", TEXT_DIM, 16))
         self.recent_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         self.recent_btn.setPopupMode(QToolButton.InstantPopup)
@@ -189,14 +177,32 @@ class MixerWindow(QMainWindow):
         self.recent_menu = QMenu(self.recent_btn)
         self.recent_btn.setMenu(self.recent_menu)
 
+        self.lang_btn = QToolButton()
+        self.lang_btn.setObjectName("ghost")
+        self.lang_btn.setPopupMode(QToolButton.InstantPopup)
+        self.lang_btn.setCursor(Qt.PointingHandCursor)
+        self.lang_btn.setFocusPolicy(Qt.NoFocus)
+        self.lang_menu = QMenu(self.lang_btn)
+        self.lang_group = QActionGroup(self)
+        self.lang_group.setExclusive(True)
+        for code, name in LANGUAGES.items():
+            act = QAction(name, self, checkable=True)
+            act.setData(code)
+            act.setChecked(code == language())
+            act.triggered.connect(lambda _=False, c=code: self.set_ui_language(c))
+            self.lang_group.addAction(act)
+            self.lang_menu.addAction(act)
+        self.lang_btn.setMenu(self.lang_menu)
+
         self.help_btn = _button("?", "round")
-        self.help_btn.setToolTip(SHORTCUTS_HTML)
         self.help_btn.clicked.connect(
-            lambda: QToolTip.showText(self.help_btn.mapToGlobal(QPoint(-260, 40)), SHORTCUTS_HTML, self.help_btn))
+            lambda: QToolTip.showText(self.help_btn.mapToGlobal(QPoint(-300, 40)), tr("shortcuts_html"),
+                                      self.help_btn))
 
         row.addWidget(self.url_pill, 1)
         row.addWidget(self.split_btn)
         row.addWidget(self.recent_btn)
+        row.addWidget(self.lang_btn)
         row.addWidget(self.help_btn)
         return row
 
@@ -205,10 +211,11 @@ class MixerWindow(QMainWindow):
         row.setSpacing(12)
         col = QVBoxLayout()
         col.setSpacing(2)
-        self.title_label = QLabel("No song loaded")
+        self.title_label = QLabel()
+        self._title: str | None = None
         self.title_label.setObjectName("h1")
         self.title_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.status_label = QLabel("Drop an audio file onto the window, or paste a link above.")
+        self.status_label = QLabel()
         self.status_label.setObjectName("status")
         col.addWidget(self.title_label)
         col.addWidget(self.status_label)
@@ -216,7 +223,7 @@ class MixerWindow(QMainWindow):
         self.progress.setTextVisible(False)
         self.progress.setFixedWidth(180)
         self.progress.hide()
-        self.cancel_btn = _button("Cancel", "danger")
+        self.cancel_btn = _button("", "danger")
         self.cancel_btn.clicked.connect(self._cancel_job)
         self.cancel_btn.hide()
         row.addLayout(col, 1)
@@ -231,9 +238,10 @@ class MixerWindow(QMainWindow):
         lay.setSpacing(10)
 
         head = QHBoxLayout()
-        head.addWidget(_section("Mixer"))
+        self.mixer_title = _section("")
+        head.addWidget(self.mixer_title)
         head.addStretch(1)
-        self.mode_toggle = SegmentedToggle(["Simple", "4 Stems"])
+        self.mode_toggle = SegmentedToggle(["Simple", "4 Stems"])  # retranslated below
         self.mode_toggle.currentChanged.connect(self._apply_mode)
         head.addWidget(self.mode_toggle)
         lay.addLayout(head)
@@ -279,15 +287,16 @@ class MixerWindow(QMainWindow):
         kl = QVBoxLayout(key_card)
         kl.setContentsMargins(16, 14, 16, 14)
         kl.setSpacing(10)
-        kl.addWidget(_section("Key / Transpose"))
+        self.key_title = _section("")
+        kl.addWidget(self.key_title)
         stepper = QFrame()
         stepper.setObjectName("stepper")
         sl = QHBoxLayout(stepper)
         sl.setContentsMargins(4, 4, 4, 4)
         sl.setSpacing(4)
-        self.key_down_btn = _button("−", tip="Down one semitone  ( [  or  ↓ )")
-        self.key_up_btn = _button("+", tip="Up one semitone  ( ]  or  ↑ )")
-        self.key_readout = _button("0 st", "keyReadout", "Click to go back to the original key")
+        self.key_down_btn = _button("−")
+        self.key_up_btn = _button("+")
+        self.key_readout = _button("", "keyReadout")
         self.key_readout.setFont(ui_font(None, None, tabular=True))
         self.key_down_btn.clicked.connect(lambda: self.transpose_step(-1))
         self.key_up_btn.clicked.connect(lambda: self.transpose_step(1))
@@ -296,7 +305,7 @@ class MixerWindow(QMainWindow):
         sl.addWidget(self.key_readout, 1)
         sl.addWidget(self.key_up_btn)
         kl.addWidget(stepper)
-        self.key_status = QLabel("Tempo stays the same")
+        self.key_status = QLabel()
         self.key_status.setObjectName("muted")
         self.key_status.setFixedHeight(16)
         kl.addWidget(self.key_status)
@@ -306,12 +315,11 @@ class MixerWindow(QMainWindow):
         pl = QVBoxLayout(presets_card)
         pl.setContentsMargins(16, 14, 16, 14)
         pl.setSpacing(8)
-        pl.addWidget(_section("Presets"))
+        self.presets_title = _section("")
+        pl.addWidget(self.presets_title)
         self.preset_btns = {}
-        for key, text, tip in (("original", "Original", "Every stem at 100 %"),
-                               ("minus", "Minus  ·  no vocals", "Vocals muted, instruments at 100 %"),
-                               ("vocals", "Vocals only", "Vocals at 100 %, instruments muted")):
-            btn = _button(text, "preset", tip)
+        for key in ("original", "minus", "vocals"):
+            btn = _button("", "preset")
             btn.setCheckable(True)
             btn.clicked.connect(lambda _=False, k=key: self.apply_preset(k))
             pl.addWidget(btn)
@@ -340,11 +348,11 @@ class MixerWindow(QMainWindow):
         self.total_label.setFont(ui_font(None, None, tabular=True))
         self.total_label.setMinimumWidth(64)
         self.total_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.stop_btn = _button(name="icon", tip="Stop", icon="stop", icon_color=TEXT_DIM, icon_size=18)
-        self.back_btn = _button(name="icon", tip="Back 5 s  (←)", icon="back5", icon_color=TEXT_DIM, icon_size=22)
-        self.play_btn = _button(name="play", tip="Play / Pause  (Space)", icon="play", icon_color="#FFFFFF",
+        self.stop_btn = _button(name="icon", icon="stop", icon_color=TEXT_DIM, icon_size=18)
+        self.back_btn = _button(name="icon", icon="back5", icon_color=TEXT_DIM, icon_size=22)
+        self.play_btn = _button(name="play", icon="play", icon_color="#FFFFFF",
                                 icon_size=22)
-        self.fwd_btn = _button(name="icon", tip="Forward 5 s  (→)", icon="fwd5", icon_color=TEXT_DIM, icon_size=22)
+        self.fwd_btn = _button(name="icon", icon="fwd5", icon_color=TEXT_DIM, icon_size=22)
         self._play_icon = make_icon("play", "#FFFFFF", 22)
         self._pause_icon = make_icon("pause", "#FFFFFF", 22)
         self._showing_pause = False
@@ -365,6 +373,54 @@ class MixerWindow(QMainWindow):
         tr.addWidget(self.total_label)
         tl.addLayout(tr)
         return card
+
+    # ============================================================== language
+    def set_ui_language(self, code: str) -> None:
+        code = set_language(code)
+        self.settings.setValue("ui/language", code)
+        for act in self.lang_group.actions():
+            act.setChecked(act.data() == code)
+        self.retranslate()
+
+    def retranslate(self) -> None:
+        self.lang_btn.setText("EN" if language() == "en" else "ՀԱՅ")
+        self.lang_btn.setToolTip(tr("language"))
+        self.url_edit.setPlaceholderText(tr("url_placeholder"))
+        self.browse_btn.setText(tr("open_file"))
+        self.browse_btn.setToolTip(tr("open_file_tip"))
+        self.split_btn.setText(tr("split"))
+        self.split_btn.setToolTip(tr("split_tip"))
+        self.recent_btn.setText(tr("recent"))
+        self.help_btn.setToolTip(tr("shortcuts_html"))
+        self.cancel_btn.setText(tr("cancel"))
+        self.update_btn.setText(tr("update_available"))
+        self.banner_close.setToolTip(tr("dismiss"))
+        if self._update_info:
+            self._show_update(*self._update_info)
+        self.mixer_title.setText(tr("mixer").upper())
+        self.mode_toggle.set_options([tr("simple"), tr("four_stems")])
+        for idx, key in ((VOCALS, "vocals"), (INST, "instrumental"), (DRUMS, "drums"), (BASS, "bass"),
+                         (OTHER, "other"), (MASTER, "master")):
+            self.strips[idx].set_title(tr(key))
+        self.key_title.setText(tr("key_title").upper())
+        self.key_down_btn.setToolTip(tr("key_down_tip"))
+        self.key_up_btn.setToolTip(tr("key_up_tip"))
+        self.key_readout.setToolTip(tr("key_reset_tip"))
+        if not self._key_busy_msg:
+            self.key_status.setText(tr("tempo_same"))
+        self.presets_title.setText(tr("presets").upper())
+        for key, btn in self.preset_btns.items():
+            btn.setText(tr(f"preset_{key}"))
+            btn.setToolTip(tr(f"preset_{key}_tip"))
+        self.stop_btn.setToolTip(tr("stop"))
+        self.back_btn.setToolTip(tr("back5"))
+        self.fwd_btn.setToolTip(tr("fwd5"))
+        self.play_btn.setToolTip(tr("play_pause"))
+        self.title_label.setText(self._title or tr("no_song"))
+        self._render_status()
+        self._update_key_ui()
+        self._refresh_recent()
+        self.waveform.update()
 
     def _wire_shortcuts(self) -> None:
         def sc(key, fn):
@@ -520,7 +576,7 @@ class MixerWindow(QMainWindow):
         self._key_busy_msg = message if busy else ""
         self.key_status.setObjectName("keyStatus" if busy else "muted")
         if not busy:
-            self.key_status.setText("Tempo stays the same")
+            self.key_status.setText(tr("tempo_same"))
         self._repolish(self.key_status)
 
     # ============================================================== transport
@@ -528,7 +584,7 @@ class MixerWindow(QMainWindow):
         if not self.engine.has_track:
             return
         if not self.engine.is_playing and not self.engine.start():
-            self._set_status(self.engine.error or "Audio output unavailable", error=True)
+            self._audio_error()
             return
         self.engine.toggle()
 
@@ -611,8 +667,8 @@ class MixerWindow(QMainWindow):
         if self.job is not None:
             return
         patterns = " ".join(f"*{ext}" for ext in config.AUDIO_EXTENSIONS)
-        path, _ = QFileDialog.getOpenFileName(self, "Open song", str(Path.home()),
-                                              f"Audio files ({patterns});;All files (*)")
+        path, _ = QFileDialog.getOpenFileName(self, tr("open_song"), str(Path.home()),
+                                              f"{tr('audio_files')} ({patterns});;{tr('all_files')} (*)")
         if path:
             self.start_job("file", path)
 
@@ -631,7 +687,7 @@ class MixerWindow(QMainWindow):
         menu.clear()
         entries = self.cache.recent()
         if not entries:
-            act = menu.addAction("No songs yet")
+            act = menu.addAction(tr("no_songs"))
             act.setEnabled(False)
         for e in entries:
             label = e.title if len(e.title) <= 60 else e.title[:57] + "…"
@@ -639,7 +695,7 @@ class MixerWindow(QMainWindow):
             act.setToolTip(e.source)
             act.triggered.connect(lambda _=False, k=e.key: self._recent_chosen(k))
         menu.addSeparator()
-        clear = menu.addAction("Clear cache…")
+        clear = menu.addAction(tr("clear_cache_menu"))
         clear.setEnabled(bool(entries) and self.job is None)
         clear.triggered.connect(self._clear_cache)
         self.recent_btn.setEnabled(self.job is None)
@@ -654,8 +710,7 @@ class MixerWindow(QMainWindow):
         except OSError:
             size = 0
         answer = QMessageBox.question(
-            self, "Clear cache",
-            f"Delete all separated songs ({size:.0f} MB)?\nThey will need to be split again next time.",
+            self, tr("clear_cache_title"), tr("clear_cache_body", size=f"{size:.0f}"),
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if answer != QMessageBox.Yes:
             return
@@ -664,35 +719,35 @@ class MixerWindow(QMainWindow):
         self.cache.clear()
         self.current_key = None
         self.waveform.set_envelope(None, 0)
-        self.title_label.setText("No song loaded")
-        self._set_status("Cache cleared.")
+        self._set_title(None)
+        self._status_key("cache_cleared")
         self._set_track_loaded(False)
         self._refresh_recent()
 
     # =================================================================== jobs
     def start_job(self, kind: str, value: str) -> None:
         if self.job is not None:
-            self._set_status("Still working on the previous song. Cancel it first.", error=True)
+            self._status_key("busy", error=True)
             return
         if not self.engine.start():
-            self._set_status(self.engine.error or "Audio output unavailable", error=True)
+            self._audio_error()
         self.engine.pause()
         job = SplitJob(kind, value, self.cache, self.engine.samplerate, self)
         job.status.connect(self._set_status)
         job.progress.connect(self._on_progress)
-        job.titleKnown.connect(self.title_label.setText)
+        job.titleKnown.connect(self._set_title)
         job.ready.connect(self._on_ready)
         job.failed.connect(self._on_failed)
         job.cancelled.connect(self._on_cancelled)
         job.finished.connect(self._on_job_finished)
         self.job = job
         self._set_busy(True)
-        self._set_status("Preparing…")
+        self._status_key("preparing")
         job.start()
 
     def _cancel_job(self) -> None:
         if self.job is not None:
-            self._set_status("Cancelling…")
+            self._status_key("cancelling")
             self.cancel_btn.setEnabled(False)
             self.job.cancel()
 
@@ -707,24 +762,24 @@ class MixerWindow(QMainWindow):
         self.engine.load_arrays(stems)
         self.transposer.set_track(entry.key)
         self.current_key = entry.key
-        self.title_label.setText(entry.title)
+        self._set_title(entry.title)
         mix = stems[0] + stems[1] + stems[2] + stems[3]
         self.waveform.set_envelope(compute_envelope(mix), self.engine.duration)
         self.total_label.setText(format_time(self.engine.duration))
         self.time_label.setText("0:00")
         self._set_track_loaded(True)
-        self._set_status("Ready")
+        self._status_key("ready")
         self.engine.play()
 
     def _on_failed(self, message: str) -> None:
         self._set_status(message, error=True)
         if not self.engine.has_track:
-            self.title_label.setText("No song loaded")
+            self._set_title(None)
 
     def _on_cancelled(self) -> None:
-        self._set_status("Cancelled.")
+        self._status_key("cancelled")
         entry = self.cache.get(self.current_key) if self.current_key else None
-        self.title_label.setText(entry.title if entry and self.engine.has_track else "No song loaded")
+        self._set_title(entry.title if entry and self.engine.has_track else None)
 
     def _on_job_finished(self) -> None:
         job, self.job = self.job, None
@@ -752,13 +807,37 @@ class MixerWindow(QMainWindow):
             self.time_label.setText("0:00")
 
     def _set_status(self, text: str, error: bool = False) -> None:
+        """Show already-translated (or raw) text."""
+        self._status = ("text", text, {}, error)
+        self._render_status()
+
+    def _status_key(self, key: str, error: bool = False, **fields) -> None:
+        """Show a translatable message (re-rendered when the language changes)."""
+        self._status = ("key", key, fields, error)
+        self._render_status()
+
+    def _render_status(self) -> None:
+        kind, value, fields, error = self._status
+        text = tr(value, **fields) if kind == "key" else value
         self.status_label.setText(text)
         self.status_label.setToolTip(text if error else "")
         self.status_label.setProperty("error", error)
         self._repolish(self.status_label)
 
+    def _audio_error(self) -> None:
+        err = self.engine.error or ""
+        if err.startswith("Could not open audio output: "):
+            self._status_key("audio_open_failed", error=True, err=err.split(": ", 1)[1])
+        else:
+            self._status_key("audio_unavailable", error=True)
+
+    def _set_title(self, title: str | None) -> None:
+        self._title = title
+        self.title_label.setText(title or tr("no_song"))
+
     def _show_update(self, version: str, url: str) -> None:
-        self.banner_label.setText(f"Vocal Mixer {version} is available. You have {config.APP_VERSION}.")
+        self._update_info = (version, url)
+        self.banner_label.setText(tr("update_text", version=version, current=config.APP_VERSION))
         self._update_url = url
         self.banner.show()
 

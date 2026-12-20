@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (QAbstractButton, QApplication, QFrame, QHBoxLayou
                                QSizePolicy, QVBoxLayout, QWidget)
 
 import config
+from i18n import tr
 
 # ------------------------------------------------------------------- palette
 BG = "#0A0C10"
@@ -34,7 +35,7 @@ MASTER_COLOR = "#E5E7EB"
 
 FONT_FAMILIES = ["Inter", "Inter Variable", "Segoe UI Variable Text", "Segoe UI Variable", "SF Pro Display",
                  "SF Pro Text", ".AppleSystemUIFont", "Helvetica Neue", "Segoe UI", "Noto Sans",
-                 "Cantarell", "Ubuntu", "sans-serif"]
+                 "Cantarell", "Ubuntu", "Noto Sans Armenian", "DejaVu Sans", "sans-serif"]
 
 QSS = f"""
 * {{ color: {TEXT}; font-size: 13px; }}
@@ -136,7 +137,18 @@ def ui_font(size: float | None = None, weight: QFont.Weight | None = None, tabul
     return font
 
 
+def load_bundled_fonts() -> None:
+    """Register the bundled Noto Sans Armenian so Armenian renders on every OS."""
+    from PySide6.QtGui import QFontDatabase
+
+    folder = config.resource_path("assets", "fonts")
+    if folder.is_dir():
+        for path in folder.glob("*.ttf"):
+            QFontDatabase.addApplicationFont(str(path))
+
+
 def apply_app_font(app: QApplication) -> None:
+    load_bundled_fonts()
     font = QFont(app.font())
     font.setFamilies(FONT_FAMILIES)
     font.setHintingPreference(QFont.PreferNoHinting)
@@ -372,7 +384,10 @@ class ModernFader(QWidget):
         self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
         self.setCursor(Qt.PointingHandCursor)
         self.setMouseTracking(True)
-        self.setToolTip("Drag, scroll, or double-click to reset to 100 %")
+        self.retranslate()
+
+    def retranslate(self) -> None:
+        self.setToolTip(tr("fader_tip"))
 
     def value(self) -> int:
         return self._value
@@ -488,8 +503,11 @@ class MuteButton(QAbstractButton):
         self.setFixedSize(34, 30)
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.NoFocus)
-        self.setToolTip("Mute")
-        self.toggled.connect(lambda on: self.setToolTip("Unmute" if on else "Mute"))
+        self.toggled.connect(lambda _on: self.retranslate())
+        self.retranslate()
+
+    def retranslate(self) -> None:
+        self.setToolTip(tr("unmute") if self.isChecked() else tr("mute"))
 
     def sizeHint(self) -> QSize:
         return QSize(34, 30)
@@ -532,7 +550,7 @@ class ChannelStrip(QFrame):
         dot = QLabel()
         dot.setFixedSize(7, 7)
         dot.setStyleSheet(f"background: {color}; border-radius: 3px;")
-        name = QLabel(title)
+        self.name_label = name = QLabel(title)
         name.setFont(ui_font(None, QFont.DemiBold))
         name.setStyleSheet(f"color: {TEXT}; font-size: 12px; font-weight: 600;")
         head.addStretch(1)
@@ -580,6 +598,11 @@ class ChannelStrip(QFrame):
         lay.addSpacing(4)
         lay.addLayout(mute_row)
 
+    def set_title(self, title: str) -> None:
+        self.name_label.setText(title)
+        self.fader.retranslate()
+        self.mute_btn.retranslate()
+
     def _on_value(self, value: int) -> None:
         self.pct.setText(f"{value}%")
         self.db.setText(format_db(value))
@@ -614,9 +637,14 @@ class SegmentedToggle(QWidget):
         self.setFixedHeight(32)
         self.setMouseTracking(True)
         self.setCursor(Qt.PointingHandCursor)
+        self.set_options(options)
+
+    def set_options(self, options: list[str]) -> None:
+        self.options = options
         fm = self.fontMetrics()
         self._seg_w = max(fm.horizontalAdvance(o) for o in options) + 30
         self.setFixedWidth(int(self._seg_w * len(options) + 6))
+        self.update()
 
     def currentIndex(self) -> int:
         return self._index
@@ -740,7 +768,7 @@ class WaveformView(QWidget):
         p.setRenderHint(QPainter.Antialiasing, True)
         if self._env is None:
             p.setPen(QColor(TEXT_FAINT))
-            p.drawText(self.rect(), Qt.AlignCenter, "Drop a song or paste a link to see its waveform")
+            p.drawText(self.rect(), Qt.AlignCenter, tr("wave_empty"))
             p.end()
             return
         if self._cache is None:

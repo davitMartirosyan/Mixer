@@ -21,6 +21,8 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from PySide6.QtCore import QObject, Signal
 
+from i18n import tr
+
 MIN_SEMITONES, MAX_SEMITONES = -6, 6
 WINDOW_BEFORE_S = 0.5
 WINDOW_AFTER_S = 20.0
@@ -48,7 +50,8 @@ def clamp_semitones(value: int) -> int:
 
 
 def format_semitones(value: int) -> str:
-    return "0 st" if value == 0 else f"{value:+d} st"
+    unit = tr("semitone_unit")
+    return f"0 {unit}" if value == 0 else f"{value:+d} {unit}".replace("-", "−")
 
 
 class Transposer(QObject):
@@ -120,7 +123,7 @@ class Transposer(QObject):
             with self._lock:
                 self._job = (gen, self._track_key, semitones, track)
             self._wake.set()
-            self.busyChanged.emit(True, f"Shifting to {format_semitones(semitones)}…")
+            self.busyChanged.emit(True, tr("shifting_to", st=format_semitones(semitones)))
             return semitones
         self.busyChanged.emit(False, "")
         self.keyApplied.emit(semitones)
@@ -163,7 +166,7 @@ class Transposer(QObject):
                     if not self._current(gen):
                         continue
                     self.engine.set_variant(window, start=start)
-                    self.busyChanged.emit(True, f"{format_semitones(semitones)} · finishing…")
+                    self.busyChanged.emit(True, tr("finishing", st=format_semitones(semitones)))
 
                 # 2) whole song, then cache and swap in
                 shifted = self._shift_all(stems, semitones)
@@ -186,4 +189,4 @@ class Transposer(QObject):
                     with self._lock:
                         self._job = None
                     self.busyChanged.emit(False, "")
-                    self.failed.emit(f"Transpose failed: {exc}")
+                    self.failed.emit(tr("transpose_failed", err=exc))

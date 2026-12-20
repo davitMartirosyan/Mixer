@@ -24,6 +24,7 @@ import numpy as np
 from PySide6.QtCore import QThread, Signal
 
 import config
+from i18n import tr, tr_status
 
 STEM_NAMES = config.STEM_NAMES
 STEM_FILES = tuple(f"{name}.flac" for name in STEM_NAMES)   # vocals, drums, bass, other
@@ -249,11 +250,11 @@ def _separation_process(src: str, out_dir: str, model_name: str, q) -> None:
         torch.load = _full_load
         torch.set_num_threads(max(1, os.cpu_count() or 1))
         device = pick_device()
-        q.put(("status", f"Loading AI model ({device.upper()})..."))
+        q.put(("status", ("loading_model", {"device": device.upper()})))
         model = get_model(model_name)
         model.eval()
 
-        q.put(("status", "Decoding audio..."))
+        q.put(("status", ("decoding", {})))
         wav_np = decode_audio(src, model.samplerate)
         if len(wav_np) < model.samplerate // 2:
             raise RuntimeError("The audio is too short to split.")
@@ -265,7 +266,7 @@ def _separation_process(src: str, out_dir: str, model_name: str, q) -> None:
         dapply.tqdm = types.SimpleNamespace(tqdm=lambda it, **kw: _ProgressBar(q, it, **kw))
 
         def run(dev: str):
-            q.put(("status", f"Splitting stems ({dev.upper()})..."))
+            q.put(("status", ("splitting_on", {"device": dev.upper()})))
             with torch.no_grad():
                 return dapply.apply_model(model, wav[None], device=dev, shifts=1, split=True,
                                           overlap=0.25, progress=True, num_workers=0)[0]
@@ -286,7 +287,7 @@ def _separation_process(src: str, out_dir: str, model_name: str, q) -> None:
         scale = peak / 0.999 if peak > 0.999 else 1.0
         stems = [(x / scale).astype(np.float32) for x in stems]
 
-        q.put(("status", "Saving stems..."))
+        q.put(("status", ("saving_stems", {})))
         sr = model.samplerate
         for fname, data in zip(STEM_FILES, stems):
             sf.write(os.path.join(out_dir, fname), data, sr, subtype="PCM_24")
@@ -335,7 +336,7 @@ def self_test(report_path: str | None = None, timeout: float = 900.0) -> int:
                     break
                 continue
             if kind == "status":
-                lines.append(f"status: {payload}")
+                lines.append(f"status: {tr_status(payload)}")
             elif kind == "error":
                 lines.append(f"ERROR: {payload}")
                 break
@@ -410,14 +411,14 @@ class SplitJob(QThread):
             if self.kind == "cache":
                 entry = self.cache.get(self.value)
                 if entry is None:
-                    raise RuntimeError("That song is no longer in the cache.")
+                    raise RuntimeError(tr("not_in_cache"))
             elif self.kind == "file":
                 entry = self._from_file(self.value)
             else:
                 entry = self._from_url(self.value)
             self._check()
             self.titleKnown.emit(entry.title)
-            self.status.emit("Loading stems...")
+            self.status.emit(tr("loading_stems"))
             self.progress.emit(-1)
             from audio_engine import load_stem
 
@@ -443,10 +444,10 @@ class SplitJob(QThread):
     def _from_file(self, path: str):
         p = Path(path)
         if not p.is_file():
-            raise RuntimeError(f"File not found: {path}")
+            raise RuntimeError(tr("file_not_found", path=path))
         title = p.stem
         self.titleKnown.emit(title)
-        self.status.emit("Checking cache...")
+        self.status.emit(tr("checking_cache"))
         self.progress.emit(-1)
         key = file_hash(p)
         entry = self.cache.get(key)
@@ -465,7 +466,7 @@ class SplitJob(QThread):
 
         import yt_dlp
 
-        self.status.emit("Looking up link...")
+        self.status.emit(tr("looking_up"))
         self.progress.emit(-1)
         work = self._work_dir()
 
@@ -496,7 +497,7 @@ class SplitJob(QThread):
             if info.get("entries"):
                 first = next((e for e in info["entries"] if e), None)
                 if first is None:
-                    raise RuntimeError("No playable item found at that link.")
+                    raise RuntimeError(tr("no_playable"))
                 info = ydl.extract_info(first.get("webpage_url") or first["url"], download=False)
             self._check()
             title = info.get("title") or url
@@ -506,7 +507,7 @@ class SplitJob(QThread):
             if entry:
                 self.cache.remember_url(url, key)
                 return entry
-            self.status.emit("Downloading...")
+            self.status.emit(tr("downloading"))
             self.progress.emit(0.0)
             info = ydl.process_ie_result(info, download=True)
 
@@ -516,7 +517,7 @@ class SplitJob(QThread):
         if not src or not os.path.exists(src):
             files = [f for f in work.iterdir() if f.name.startswith("source.")]
             if not files:
-                raise RuntimeError("Download finished but no audio file was produced.")
+                raise RuntimeError(tr("no_audio_file"))
             src = str(files[0])
 
         stems = self._work_dir()
@@ -528,7 +529,7 @@ class SplitJob(QThread):
     # ------------------------------------------------------------ separation
     def _separate(self, src: str, out_dir: Path) -> dict:
         self._check()
-        self.status.emit("Splitting stems...")
+        self.status.emit(tr("splitting"))
         self.progress.emit(-1)
         ctx = mp.get_context("spawn")
         q = ctx.Queue()
@@ -548,16 +549,17 @@ class SplitJob(QThread):
                         try:
                             kind, payload = q.get(timeout=0.5)
                         except queue.Empty:
-                            raise RuntimeError(f"Separation process exited unexpectedly (code {proc.exitcode}).")
+                            raise RuntimeError(tr("sep_exited", code=proc.exitcode))
                     else:
                         continue
                 if kind == "status":
-                    self.status.emit(payload)
-                    self.progress.emit(-1 if "Splitting" not in payload else 0.0)
+                    self.status.emit(tr_status(payload))
+                    is_split = isinstance(payload, (tuple, list)) and payload[0] == "splitting_on"
+                    self.progress.emit(0.0 if is_split else -1)
                 elif kind == "progress":
                     self.progress.emit(float(payload))
                 elif kind == "error":
-                    raise RuntimeError(f"Separation failed: {payload}")
+                    raise RuntimeError(tr("sep_failed", err=payload))
                 elif kind == "done":
                     return payload
         finally:

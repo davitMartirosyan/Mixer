@@ -39,6 +39,10 @@ export step: just load, split, and sing.
   waveform with elapsed and total time.
 - **Shortcuts:** `Space` plays or pauses, `M` mutes the vocals, `←`/`→` jump
   5 s, `[`/`]` or `↓`/`↑` change the key, and `Ctrl/Cmd+O` opens a file. Press `Esc` to leave the link box.
+- **Languages:** English (default) and Armenian (Հայերեն). Switch from the
+  language button in the top bar. The app remembers your choice and ships
+  its own Armenian font (Noto Sans Armenian, SIL OFL), so the text looks
+  the same on every system.
 - **Update banner:** on startup the app checks GitHub Releases in the
   background and shows a small banner when a newer version is out.
 
@@ -97,6 +101,7 @@ new app over the old one. Your cached songs are kept.
 | `audio_engine.py` | `sounddevice.OutputStream` callback mixes the four stems (`vocals·gV + (drums·gD + bass·gB + other·gO)·gInst`) × master and applies a soft clipper. Gains ramp across each ~10 ms block, so faders, mutes and presets respond instantly without clicks. The callback also computes RMS and peak levels for the meters. |
 | `splitter.py` | `SplitJob` (`QThread`): runs yt-dlp → Demucs (4 stems) → cache → loads the stems. Demucs runs in a child process, so **Cancel** stops it at once. It picks CUDA → MPS (Apple Silicon) → CPU and falls back to CPU if the GPU fails. |
 | `transpose.py` | Pitch shifting on a background thread. It shifts a window around the playhead first, then the whole song, and swaps buffers in the engine without moving the playhead. Keeps an LRU cache of shifted pairs per key. |
+| `i18n.py` | English and Armenian UI strings; `tr("key")` picks the current language. |
 | `updater.py` | Asynchronous GitHub "latest release" check; fails silently. |
 | `ui/mixer_window.py` | Main window, drag & drop, shortcuts, job wiring, 60 FPS meter timer. |
 | `ui/widgets.py` | Dark QSS theme, custom-painted VU meters, faders, channel strips and waveform. |
