@@ -20,6 +20,7 @@ METER_FPS = 60
 
 # Separation
 DEMUCS_MODEL = "htdemucs"
+STEM_NAMES = ("vocals", "drums", "bass", "other")   # order used for files, arrays and gains
 AUDIO_EXTENSIONS = (".mp3", ".wav", ".m4a", ".flac", ".ogg")
 RECENT_LIMIT = 30
 

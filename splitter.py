@@ -25,8 +25,7 @@ from PySide6.QtCore import QThread, Signal
 
 import config
 
-from audio_engine import STEM_NAMES
-
+STEM_NAMES = config.STEM_NAMES
 STEM_FILES = tuple(f"{name}.flac" for name in STEM_NAMES)   # vocals, drums, bass, other
 META_FILE = "meta.json"
 CACHE_LAYOUT = "stems_v2"     # v1 (2-stem) entries lived in "stems" and are ignored

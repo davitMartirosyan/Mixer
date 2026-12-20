@@ -48,14 +48,14 @@ _use_bundled_portaudio()
 try:  # keep the UI usable (with an error message) if PortAudio is missing
     import sounddevice as sd
     _SD_IMPORT_ERROR: str | None = None
-except OSError as exc:  # pragma: no cover - depends on the machine
+except Exception as exc:  # pragma: no cover - missing PortAudio or no audio server
     sd = None
     _SD_IMPORT_ERROR = str(exc)
 
 import soundfile as sf
 
 # Stem order everywhere (files, arrays, gains)
-STEM_NAMES = ("vocals", "drums", "bass", "other")
+STEM_NAMES = config.STEM_NAMES
 N_STEMS = len(STEM_NAMES)
 VOCALS, DRUMS, BASS, OTHER = range(N_STEMS)
 INST_STEMS = (DRUMS, BASS, OTHER)
