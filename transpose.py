@@ -6,8 +6,8 @@ both on a background thread and never in the audio callback:
 1. A ~20 s window around the playhead is shifted first (well under a second on
    a typical machine) and handed to the engine, so the new key is heard almost
    immediately.
-2. Then the full stems are shifted and swapped in seamlessly, and the pair is
-   kept in a small in-memory LRU cache keyed by (track, semitones). Key 0 is
+2. Then the full stems are shifted and swapped in seamlessly, and the set is
+   kept in a size-capped in-memory LRU cache keyed by (track, semitones). Key 0 is
    always the original stems and is instant.
 
 pedalboard releases the GIL while processing, so playback and the UI stay smooth.
@@ -24,7 +24,7 @@ from PySide6.QtCore import QObject, Signal
 MIN_SEMITONES, MAX_SEMITONES = -6, 6
 WINDOW_BEFORE_S = 0.5
 WINDOW_AFTER_S = 20.0
-CACHE_SIZE = 4            # shifted stem pairs kept in memory (~170 MB each for a 4-min song)
+CACHE_BYTES = 1_200_000_000   # shifted stem sets kept in memory (~340 MB per key for a 4-min song)
 
 
 def pitch_shift(data: np.ndarray, samplerate: int, semitones: int) -> np.ndarray:
@@ -63,12 +63,12 @@ class Transposer(QObject):
         self.engine = engine
         self.semitones = 0
         self._track_key: str | None = None
-        self._cache: OrderedDict[tuple[str, int], tuple[np.ndarray, np.ndarray]] = OrderedDict()
+        self._cache: OrderedDict[tuple[str, int], tuple[np.ndarray, ...]] = OrderedDict()
         self._gen = 0
         self._wake = threading.Event()
         self._lock = threading.Lock()
         self._job: tuple | None = None
-        self._pool = ThreadPoolExecutor(max_workers=2)   # vocals + instrumental in parallel
+        self._pool = ThreadPoolExecutor(max_workers=4)   # all four stems in parallel
         self._thread = threading.Thread(target=self._run, name="transpose", daemon=True)
         self._thread.start()
 
@@ -115,7 +115,7 @@ class Transposer(QObject):
         if semitones == 0:
             self.engine.set_variant(None)
         elif cached is not None:
-            self.engine.set_variant(*cached, start=0)
+            self.engine.set_variant(cached, start=0)
         else:
             with self._lock:
                 self._job = (gen, self._track_key, semitones, track)
@@ -137,11 +137,10 @@ class Transposer(QObject):
         with self._lock:
             return gen == self._gen
 
-    def _shift_pair(self, vocals: np.ndarray, inst: np.ndarray, semitones: int):
+    def _shift_all(self, stems, semitones: int) -> tuple[np.ndarray, ...]:
         sr = self.engine.samplerate
-        fv = self._pool.submit(pitch_shift, vocals, sr, semitones)
-        fi = self._pool.submit(pitch_shift, inst, sr, semitones)
-        return fv.result(), fi.result()
+        futures = [self._pool.submit(pitch_shift, x, sr, semitones) for x in stems]
+        return tuple(f.result() for f in futures)
 
     def _run(self) -> None:
         while True:
@@ -151,33 +150,35 @@ class Transposer(QObject):
                 job = self._job
             if job is None:
                 continue
-            gen, key, semitones, (vocals, inst) = job
+            gen, key, semitones, stems = job
             try:
                 # 1) quick window around the playhead
                 sr = self.engine.samplerate
                 pos = int(self.engine.position * sr)
                 start = max(0, pos - int(WINDOW_BEFORE_S * sr))
-                end = min(len(vocals), pos + int(WINDOW_AFTER_S * sr))
-                if end - start < len(vocals):
-                    wv, wi = self._shift_pair(vocals[start:end], inst[start:end], semitones)
+                length = len(stems[0])
+                end = min(length, pos + int(WINDOW_AFTER_S * sr))
+                if end - start < length:
+                    window = self._shift_all([x[start:end] for x in stems], semitones)
                     if not self._current(gen):
                         continue
-                    self.engine.set_variant(wv, wi, start=start)
+                    self.engine.set_variant(window, start=start)
                     self.busyChanged.emit(True, f"{format_semitones(semitones)} · finishing…")
 
                 # 2) whole song, then cache and swap in
-                fv, fi = self._shift_pair(vocals, inst, semitones)
+                shifted = self._shift_all(stems, semitones)
                 with self._lock:
                     if self._track_key == key:
-                        self._cache[(key, semitones)] = (fv, fi)
+                        self._cache[(key, semitones)] = shifted
                         self._cache.move_to_end((key, semitones))
-                        while len(self._cache) > CACHE_SIZE:
+                        while len(self._cache) > 1 and sum(
+                                sum(x.nbytes for x in v) for v in self._cache.values()) > CACHE_BYTES:
                             self._cache.popitem(last=False)
                     current = gen == self._gen
                     if current:
                         self._job = None
                 if current:
-                    self.engine.set_variant(fv, fi, start=0)
+                    self.engine.set_variant(shifted, start=0)
                     self.busyChanged.emit(False, "")
                     self.keyApplied.emit(semitones)
             except Exception as exc:  # pragma: no cover - surfaced in the UI

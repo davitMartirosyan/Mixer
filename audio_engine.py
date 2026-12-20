@@ -1,8 +1,9 @@
-"""Real-time two-stem mixer built on sounddevice (PortAudio).
+"""Real-time four-stem mixer built on sounddevice (PortAudio).
 
 All mixing happens inside the PortAudio callback:
 
-    out = soft_clip((vocals * vocal_gain + inst * inst_gain) * master_gain)
+    inst = drums*gD + bass*gB + other*gO      (each also x the Instrumental group gain)
+    out  = soft_clip((vocals*gV + inst) * master_gain)
 
 Gains are ramped linearly across each audio block, so fader moves, mute/solo
 and presets take effect on the very next block (~10 ms) without zipper noise
@@ -53,7 +54,14 @@ except OSError as exc:  # pragma: no cover - depends on the machine
 
 import soundfile as sf
 
-VOCALS, INST, MASTER = 0, 1, 2
+# Stem order everywhere (files, arrays, gains)
+STEM_NAMES = ("vocals", "drums", "bass", "other")
+N_STEMS = len(STEM_NAMES)
+VOCALS, DRUMS, BASS, OTHER = range(N_STEMS)
+INST_STEMS = (DRUMS, BASS, OTHER)
+# Meter rows: one per stem, then the Instrumental group (drums+bass+other), then master
+INST, MASTER = N_STEMS, N_STEMS + 1
+N_METERS = N_STEMS + 2
 
 
 def soft_clip(x: np.ndarray, threshold: float = config.SOFT_CLIP_THRESHOLD) -> np.ndarray:
@@ -99,7 +107,12 @@ def load_stem(path: str, target_rate: int, scale: float = 1.0) -> np.ndarray:
 
 
 class AudioEngine:
-    """Owns the output stream and the two stems currently loaded."""
+    """Owns the output stream and the four stems currently loaded.
+
+    Gain of stem k = stem_gain[k] (x group_gain for drums/bass/other), zero if
+    that stem or its group is muted. The UI's Simple mode drives the group
+    (Instrumental) strip, 4-Stem mode drives the individual stems.
+    """
 
     def __init__(self, samplerate: int = config.SAMPLE_RATE, blocksize: int = 512):
         self.samplerate = samplerate
@@ -108,8 +121,7 @@ class AudioEngine:
         self._stream = None
         self._lock = threading.Lock()
 
-        # Track data (swapped atomically as a tuple)
-        self._track: tuple[np.ndarray, np.ndarray] | None = None
+        self._track: tuple[np.ndarray, ...] | None = None
         self._pos = 0
         self._seek_to: int | None = None
         self._playing = False
@@ -117,26 +129,25 @@ class AudioEngine:
         self.finished = False
 
         # Mixer state written by the UI, read by the callback
-        self.vocal_gain = 1.0
-        self.inst_gain = 1.0
+        self.stem_gain = [1.0] * N_STEMS
+        self.stem_mute = [False] * N_STEMS
+        self.group_gain = 1.0
+        self.group_mute = False
         self.master_gain = 1.0
-        self.vocal_mute = False
-        self.inst_mute = False
-        self.vocal_solo = False
-        self.inst_solo = False
+        self.master_mute = False
 
         # Optional pitch-shifted copy of the stems (see transpose.py):
-        # (vocals, inst, start_frame, end_frame). Outside that range the
+        # (stems tuple, start_frame, end_frame). Outside that range the
         # originals play. Source changes are crossfaded over one block.
-        self._variant: tuple[np.ndarray, np.ndarray, int, int] | None = None
+        self._variant: tuple[tuple[np.ndarray, ...], int, int] | None = None
         self._last_source: tuple | None = None
 
-        # Gains actually applied on the previous block (for ramping)
-        self._applied = np.zeros(3, dtype=np.float32)
+        # Gains actually applied on the previous block (for ramping): 4 stems + master
+        self._applied = np.zeros(N_STEMS + 1, dtype=np.float32)
 
-        # Meter data: [strip, channel]
-        self.rms = np.zeros((3, 2), dtype=np.float32)
-        self._peak_acc = np.zeros((3, 2), dtype=np.float32)
+        # Meter data: [meter row, channel]
+        self.rms = np.zeros((N_METERS, 2), dtype=np.float32)
+        self._peak_acc = np.zeros((N_METERS, 2), dtype=np.float32)
 
     # ------------------------------------------------------------------ stream
     def start(self) -> bool:
@@ -185,18 +196,17 @@ class AudioEngine:
                 pass
 
     # ------------------------------------------------------------------- track
-    def load_arrays(self, vocals: np.ndarray, inst: np.ndarray) -> None:
-        vocals = to_stereo_float32(vocals)
-        inst = to_stereo_float32(inst)
-        n = max(len(vocals), len(inst))
-        if len(vocals) < n:
-            vocals = np.pad(vocals, ((0, n - len(vocals)), (0, 0)))
-        if len(inst) < n:
-            inst = np.pad(inst, ((0, n - len(inst)), (0, 0)))
+    def load_arrays(self, stems) -> None:
+        """Load the stems (sequence of N_STEMS arrays, order = STEM_NAMES)."""
+        stems = [to_stereo_float32(x) for x in stems]
+        if len(stems) != N_STEMS:
+            raise ValueError(f"expected {N_STEMS} stems, got {len(stems)}")
+        n = max(len(x) for x in stems)
+        stems = tuple(np.pad(x, ((0, n - len(x)), (0, 0))) if len(x) < n else x for x in stems)
         with self._lock:
             self._playing = False
             self._pause_pending = False
-            self._track = (vocals, inst)
+            self._track = stems
             self._variant = None
             self._last_source = None
             self._pos = 0
@@ -214,21 +224,17 @@ class AudioEngine:
             self._seek_to = None
         self.rms[:] = 0.0
 
-    def set_variant(self, vocals: np.ndarray | None, inst: np.ndarray | None = None, start: int = 0) -> None:
+    def set_variant(self, stems=None, start: int = 0) -> None:
         """Swap in pitch-shifted stems (or None for the originals) without
         touching the play position or play/pause state."""
-        if vocals is None:
+        if stems is None:
             self._variant = None
         else:
-            self._variant = (vocals, inst, int(start), int(start) + len(vocals))
-
-    def variant_covers_position(self) -> bool:
-        variant = self._variant
-        pos = int(self.position * self.samplerate)
-        return variant is not None and variant[2] <= pos < variant[3]
+            stems = tuple(stems)
+            self._variant = (stems, int(start), int(start) + len(stems[0]))
 
     @property
-    def track(self) -> tuple[np.ndarray, np.ndarray] | None:
+    def track(self) -> tuple[np.ndarray, ...] | None:
         return self._track
 
     @property
@@ -258,7 +264,7 @@ class AudioEngine:
             self._seek_frames(0)
         self.finished = False
         self._pause_pending = False
-        self._applied[MASTER] = 0.0          # fade in over the first block
+        self._applied[N_STEMS] = 0.0          # fade in over the first block
         self._playing = True
 
     def pause(self) -> None:
@@ -289,20 +295,22 @@ class AudioEngine:
         frame = max(0, min(int(frame), len(track[0]) - 1))
         self.finished = False
         if self._playing:
-            self._applied[MASTER] = 0.0      # tiny fade-in to avoid a click
+            self._applied[N_STEMS] = 0.0      # tiny fade-in to avoid a click
             self._seek_to = frame
         else:
             self._pos = frame
             self._seek_to = None
 
     # ------------------------------------------------------------------ levels
-    def target_gains(self) -> tuple[float, float, float]:
-        any_solo = self.vocal_solo or self.inst_solo
-        v_on = not self.vocal_mute and (not any_solo or self.vocal_solo)
-        i_on = not self.inst_mute and (not any_solo or self.inst_solo)
-        return (self.vocal_gain if v_on else 0.0,
-                self.inst_gain if i_on else 0.0,
-                self.master_gain)
+    def target_gains(self) -> np.ndarray:
+        """Effective gains: [vocals, drums, bass, other, master]."""
+        g = np.empty(N_STEMS + 1, dtype=np.float32)
+        group = 0.0 if self.group_mute else self.group_gain
+        for k in range(N_STEMS):
+            gain = 0.0 if self.stem_mute[k] else self.stem_gain[k]
+            g[k] = gain * group if k in INST_STEMS else gain
+        g[N_STEMS] = 0.0 if self.master_mute else self.master_gain
+        return g
 
     def consume_peaks(self) -> np.ndarray:
         """Peak levels since the last call (so short transients are never missed)."""
@@ -318,13 +326,13 @@ class AudioEngine:
             self.rms[:] = 0.0
             return
 
-        vocals, inst = track
         seek = self._seek_to
         if seek is not None:
             self._seek_to = None
             self._pos = seek
         pos = self._pos
-        n = min(frames, len(vocals) - pos)
+        length = len(track[0])
+        n = min(frames, length - pos)
         if n <= 0:
             outdata.fill(0)
             self.rms[:] = 0.0
@@ -332,57 +340,56 @@ class AudioEngine:
             self.finished = True
             return
 
-        target = np.array(self.target_gains(), dtype=np.float32)
+        target = self.target_gains()
         pausing = self._pause_pending
         if pausing:
-            target[MASTER] = 0.0
+            target[N_STEMS] = 0.0
         start = self._applied
         if np.array_equal(start, target):
-            gv, gi, gm = (np.float32(g) for g in target)
+            gains = [np.float32(g) for g in target]
         else:
             ramp = (np.arange(1, n + 1, dtype=np.float32) / n)[:, None]
-            gv, gi, gm = (start[k] + (target[k] - start[k]) * ramp for k in range(3))
+            gains = [start[k] + (target[k] - start[k]) * ramp for k in range(N_STEMS + 1)]
         self._applied = target
 
         source = self._variant
-        if source is not None and not (source[2] <= pos and pos + n <= source[3]):
+        if source is not None and not (source[1] <= pos and pos + n <= source[2]):
             source = None
-        sv, si = self._read(source, vocals, inst, pos, n)
+        blocks = self._read(source, track, pos, n)
         last = self._last_source
         if last is not source:
-            if last is not None and not (last[2] <= pos and pos + n <= last[3]):
+            if last is not None and not (last[1] <= pos and pos + n <= last[2]):
                 last = None
             if last is not source:   # crossfade old -> new source over this block
-                ov, oi = self._read(last, vocals, inst, pos, n)
+                old = self._read(last, track, pos, n)
                 fade = (np.arange(1, n + 1, dtype=np.float32) / n)[:, None]
-                sv = ov + (sv - ov) * fade
-                si = oi + (si - oi) * fade
+                blocks = [o + (b - o) * fade for o, b in zip(old, blocks)]
             self._last_source = source
 
-        v = sv * gv
-        i = si * gi
-        mix = soft_clip((v + i) * gm)
+        stems = [blocks[k] * gains[k] for k in range(N_STEMS)]
+        inst = stems[DRUMS] + stems[BASS] + stems[OTHER]
+        mix = soft_clip((stems[VOCALS] + inst) * gains[N_STEMS])
 
         outdata[:n] = mix
         if n < frames:
             outdata[n:] = 0
         self._pos = pos + n
 
-        # Meters (post-fader for strips, post-clip for master)
-        for k, buf in ((VOCALS, v), (INST, i), (MASTER, mix)):
+        # Meters (post-fader per stem and group, post-clip for master)
+        for k, buf in enumerate((*stems, inst, mix)):
             self.rms[k] = np.sqrt(np.mean(np.square(buf), axis=0))
             np.maximum(self._peak_acc[k], np.max(np.abs(buf), axis=0), out=self._peak_acc[k])
 
         if pausing:
             self._playing = False
             self._pause_pending = False
-        elif self._pos >= len(vocals):
+        elif self._pos >= length:
             self._playing = False
             self.finished = True
 
     @staticmethod
-    def _read(source, vocals, inst, pos, n):
+    def _read(source, track, pos, n):
         if source is None:
-            return vocals[pos:pos + n], inst[pos:pos + n]
-        off = pos - source[2]
-        return source[0][off:off + n], source[1][off:off + n]
+            return [x[pos:pos + n] for x in track]
+        off = pos - source[1]
+        return [x[off:off + n] for x in source[0]]

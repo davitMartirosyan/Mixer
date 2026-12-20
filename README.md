@@ -1,9 +1,10 @@
 # Vocal Mixer
 
 A native desktop app (Windows, macOS, Linux) for singers: drop in a song or paste a
-YouTube link, and it splits the track into **Vocals** and **Instrumental** with
+YouTube link, and it splits the track into **Vocals, Drums, Bass and Other** with
 [Demucs](https://github.com/facebookresearch/demucs) (`htdemucs`). You then mix
-the two live on studio-style faders. There's no browser, no web server, and no
+them live on studio-style faders, either as Vocals + Instrumental or as all
+four stems. There's no browser, no web server, and no
 export step: just load, split, and sing.
 
 ![icon](assets/icon.png)
@@ -11,8 +12,8 @@ export step: just load, split, and sing.
 ## Features
 
 - **Drop or paste:** drag `.mp3 .wav .m4a .flac .ogg` files anywhere on the
-  window, use **Browse File**, or paste any `yt-dlp`-supported link and press
-  **Split & Load**. You can also drag a link from your browser.
+  window, use **Open File**, or paste any `yt-dlp`-supported link and press
+  **Split**. You can also drag a link from your browser.
 - **Background processing:** downloading and splitting run off the UI thread,
   with live status (`Downloading…` → `Splitting vocals…` → `Ready`), a progress
   bar and a **Cancel** button.
@@ -20,16 +21,20 @@ export step: just load, split, and sing.
   video id), so a song you've split before loads in about a second. The
   **Recent** list switches between cached songs, and **Clear Cache** frees
   the disk space.
-- **Real-time mixer:** Vocals, Instrumental and Master strips. Each has a
-  0–150% fader with a % / dB readout (double-click resets it to 100%) and a
-  stereo LED VU meter with peak hold. Vocals and Instrumental also have
-  **Mute** and **Solo**.
+- **Real-time mixer with two views:** switch between **Simple** and
+  **4 Stems** at any time without re-splitting or interrupting playback.
+  - **Simple** shows Vocals, Instrumental (drums + bass + other together)
+    and Master.
+  - **4 Stems** shows Vocals, Drums, Bass, Other and Master.
+
+  Each strip has a 0–150% fader with a % / dB readout (double-click resets it
+  to 100%), a slim level meter with peak hold, and a mute button.
 - **Key / Transpose:** shift the song from −6 to +6 semitones without changing
   the tempo (Spotify's [pedalboard](https://github.com/spotify/pedalboard)).
   The new key starts playing in about a second, and keys you've already used
   switch instantly. Use the − / + buttons, `[` `]` or `↓` `↑`, and click the
   readout to go back to the original key. Loading a new song resets the key to 0.
-- **Presets:** `Original`, `Minus (No Vocals)` and `Vocals Only`.
+- **Presets:** `Original`, `Minus` (no vocals) and `Vocals only`. They work in both views.
 - **Transport:** Play/Pause, Stop, −5s / +5s, and a clickable, draggable
   waveform with elapsed and total time.
 - **Shortcuts:** `Space` plays or pauses, `M` mutes the vocals, `←`/`→` jump
@@ -89,8 +94,8 @@ new app over the old one. Your cached songs are kept.
 | --- | --- |
 | `main.py` | Entry point (`multiprocessing.freeze_support()` so frozen builds can spawn the separation process). |
 | `config.py` | `APP_VERSION`, `GITHUB_REPO`, audio constants, OS-standard cache folder. |
-| `audio_engine.py` | `sounddevice.OutputStream` callback mixes `(vocals·gV + inst·gI)·gM` and applies a soft clipper. Gains ramp across each ~10 ms block, so faders, mute/solo and presets respond instantly without clicks. The callback also computes RMS and peak levels for the meters. |
-| `splitter.py` | `SplitJob` (`QThread`): runs yt-dlp → Demucs → cache → loads the stems. Demucs runs in a child process, so **Cancel** stops it at once. It picks CUDA → MPS (Apple Silicon) → CPU and falls back to CPU if the GPU fails. |
+| `audio_engine.py` | `sounddevice.OutputStream` callback mixes the four stems (`vocals·gV + (drums·gD + bass·gB + other·gO)·gInst`) × master and applies a soft clipper. Gains ramp across each ~10 ms block, so faders, mutes and presets respond instantly without clicks. The callback also computes RMS and peak levels for the meters. |
+| `splitter.py` | `SplitJob` (`QThread`): runs yt-dlp → Demucs (4 stems) → cache → loads the stems. Demucs runs in a child process, so **Cancel** stops it at once. It picks CUDA → MPS (Apple Silicon) → CPU and falls back to CPU if the GPU fails. |
 | `transpose.py` | Pitch shifting on a background thread. It shifts a window around the playhead first, then the whole song, and swaps buffers in the engine without moving the playhead. Keeps an LRU cache of shifted pairs per key. |
 | `updater.py` | Asynchronous GitHub "latest release" check; fails silently. |
 | `ui/mixer_window.py` | Main window, drag & drop, shortcuts, job wiring, 60 FPS meter timer. |

@@ -25,9 +25,11 @@ from PySide6.QtCore import QThread, Signal
 
 import config
 
-VOCALS_FILE = "vocals.flac"
-INST_FILE = "no_vocals.flac"
+from audio_engine import STEM_NAMES
+
+STEM_FILES = tuple(f"{name}.flac" for name in STEM_NAMES)   # vocals, drums, bass, other
 META_FILE = "meta.json"
+CACHE_LAYOUT = "stems_v2"     # v1 (2-stem) entries lived in "stems" and are ignored
 
 
 # --------------------------------------------------------------------- ffmpeg
@@ -93,22 +95,19 @@ class CacheEntry:
     path: Path = field(default=Path("."), repr=False)
 
     @property
-    def vocals_path(self) -> Path:
-        return self.path / VOCALS_FILE
-
-    @property
-    def inst_path(self) -> Path:
-        return self.path / INST_FILE
+    def stem_paths(self) -> list[Path]:
+        return [self.path / f for f in STEM_FILES]
 
 
 class StemCache:
     def __init__(self, root: Path | None = None):
         self.root = Path(root) if root else config.cache_dir()
-        self.stems_dir = self.root / "stems"
+        self.stems_dir = self.root / CACHE_LAYOUT
+        self.legacy_dir = self.root / "stems"
         self.work_dir = self.root / "work"
         self.stems_dir.mkdir(parents=True, exist_ok=True)
         self.work_dir.mkdir(parents=True, exist_ok=True)
-        self._url_index_path = self.root / "url_index.json"
+        self._url_index_path = self.root / "url_index_v2.json"
 
     # url -> key shortcut so re-pasting a link skips the network lookup
     def _url_index(self) -> dict:
@@ -131,7 +130,7 @@ class StemCache:
     def get(self, key: str) -> CacheEntry | None:
         path = self.stems_dir / key
         meta_path = path / META_FILE
-        if not ((path / VOCALS_FILE).exists() and (path / INST_FILE).exists() and meta_path.exists()):
+        if not (all((path / f).exists() for f in STEM_FILES) and meta_path.exists()):
             return None
         try:
             meta = json.loads(meta_path.read_text("utf-8"))
@@ -147,7 +146,8 @@ class StemCache:
     def _write_meta(self, path: Path, entry: CacheEntry) -> None:
         meta = {"title": entry.title, "source": entry.source, "duration": entry.duration,
                 "scale": entry.scale, "created": entry.created, "last_used": entry.last_used,
-                "app_version": config.APP_VERSION, "model": config.DEMUCS_MODEL}
+                "app_version": config.APP_VERSION, "model": config.DEMUCS_MODEL,
+                "stems": list(STEM_NAMES)}
         (path / META_FILE).write_text(json.dumps(meta, indent=1), "utf-8")
 
     def new_work_dir(self) -> Path:
@@ -177,13 +177,15 @@ class StemCache:
         return sum(f.stat().st_size for f in self.root.rglob("*") if f.is_file())
 
     def clear(self) -> None:
+        shutil.rmtree(self.legacy_dir, ignore_errors=True)
         for child in (self.stems_dir, self.work_dir):
             shutil.rmtree(child, ignore_errors=True)
             child.mkdir(parents=True, exist_ok=True)
-        try:
-            self._url_index_path.unlink()
-        except OSError:
-            pass
+        for index in (self._url_index_path, self.root / "url_index.json"):
+            try:
+                index.unlink()
+            except OSError:
+                pass
 
     def clean_work(self) -> None:
         """Remove leftovers from interrupted jobs."""
@@ -222,7 +224,7 @@ class _ProgressBar:
 
 
 def _separation_process(src: str, out_dir: str, model_name: str, q) -> None:
-    """Runs in a child process: decode -> Demucs -> write vocals / no_vocals FLAC."""
+    """Runs in a child process: decode -> Demucs -> write vocals / drums / bass / other FLAC."""
     try:
         if sys.stderr is None:  # windowed builds have no console
             sys.stderr = open(os.devnull, "w")
@@ -264,7 +266,7 @@ def _separation_process(src: str, out_dir: str, model_name: str, q) -> None:
         dapply.tqdm = types.SimpleNamespace(tqdm=lambda it, **kw: _ProgressBar(q, it, **kw))
 
         def run(dev: str):
-            q.put(("status", f"Splitting vocals ({dev.upper()})..."))
+            q.put(("status", f"Splitting stems ({dev.upper()})..."))
             with torch.no_grad():
                 return dapply.apply_model(model, wav[None], device=dev, shifts=1, split=True,
                                           overlap=0.25, progress=True, num_workers=0)[0]
@@ -278,21 +280,18 @@ def _separation_process(src: str, out_dir: str, model_name: str, q) -> None:
 
         sources = (sources * std + mean).cpu().numpy()
         names = list(model.sources)
-        v_idx = names.index("vocals")
-        vocals = sources[v_idx].T
-        inst = sources[[i for i in range(len(names)) if i != v_idx]].sum(axis=0).T
+        stems = [sources[names.index(name)].T for name in STEM_NAMES]
 
         # Keep headroom on disk; the engine multiplies `scale` back in on load
-        peak = float(max(np.abs(vocals).max(), np.abs(inst).max(), 1e-9))
+        peak = float(max(max(np.abs(x).max() for x in stems), 1e-9))
         scale = peak / 0.999 if peak > 0.999 else 1.0
-        vocals = (vocals / scale).astype(np.float32)
-        inst = (inst / scale).astype(np.float32)
+        stems = [(x / scale).astype(np.float32) for x in stems]
 
         q.put(("status", "Saving stems..."))
         sr = model.samplerate
-        sf.write(os.path.join(out_dir, VOCALS_FILE), vocals, sr, subtype="PCM_24")
-        sf.write(os.path.join(out_dir, INST_FILE), inst, sr, subtype="PCM_24")
-        q.put(("done", {"scale": scale, "duration": len(vocals) / sr}))
+        for fname, data in zip(STEM_FILES, stems):
+            sf.write(os.path.join(out_dir, fname), data, sr, subtype="PCM_24")
+        q.put(("done", {"scale": scale, "duration": len(stems[0]) / sr}))
     except BaseException as exc:  # report everything to the parent
         q.put(("error", f"{type(exc).__name__}: {exc}"))
 
@@ -342,10 +341,9 @@ def self_test(report_path: str | None = None, timeout: float = 900.0) -> int:
                 lines.append(f"ERROR: {payload}")
                 break
             elif kind == "done":
-                vocals, _ = sf.read(out / VOCALS_FILE)
-                inst, _ = sf.read(out / INST_FILE)
-                lines.append(f"done: {payload} vocals={vocals.shape} inst={inst.shape}")
-                ok = len(vocals) > 0 and len(inst) > 0
+                shapes = [sf.read(out / f)[0].shape for f in STEM_FILES]
+                lines.append(f"done: {payload} stems={dict(zip(STEM_NAMES, shapes))}")
+                ok = all(sh[0] > 0 for sh in shapes)
                 break
         else:
             lines.append("ERROR: timed out")
@@ -378,7 +376,7 @@ class SplitJob(QThread):
     status = Signal(str)
     progress = Signal(float)          # 0..1, or -1 for indeterminate
     titleKnown = Signal(str)
-    ready = Signal(object, object, object)   # CacheEntry, vocals ndarray, inst ndarray
+    ready = Signal(object, object)   # CacheEntry, list of stem ndarrays (STEM_NAMES order)
     failed = Signal(str)
     cancelled = Signal()
 
@@ -424,12 +422,12 @@ class SplitJob(QThread):
             self.progress.emit(-1)
             from audio_engine import load_stem
 
-            vocals = load_stem(str(entry.vocals_path), self.samplerate, entry.scale)
-            self._check()
-            inst = load_stem(str(entry.inst_path), self.samplerate, entry.scale)
-            self._check()
+            stems = []
+            for path in entry.stem_paths:
+                stems.append(load_stem(str(path), self.samplerate, entry.scale))
+                self._check()
             self.cache.touch(entry)
-            self.ready.emit(entry, vocals, inst)
+            self.ready.emit(entry, stems)
         except Cancelled:
             self.cancelled.emit()
         except Exception as exc:
@@ -531,7 +529,7 @@ class SplitJob(QThread):
     # ------------------------------------------------------------ separation
     def _separate(self, src: str, out_dir: Path) -> dict:
         self._check()
-        self.status.emit("Splitting vocals...")
+        self.status.emit("Splitting stems...")
         self.progress.emit(-1)
         ctx = mp.get_context("spawn")
         q = ctx.Queue()

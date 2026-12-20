@@ -1,47 +1,81 @@
-"""Main window: input bar, background split jobs, mixer strips, transport."""
+"""Main window: top bar, background split jobs, 4-stem mixer, inspector, transport."""
 from __future__ import annotations
 
 import time
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QEvent, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QPoint, QSettings, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
-                               QLineEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton,
-                               QSizePolicy, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+                               QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton,
+                               QToolButton, QToolTip, QVBoxLayout, QWidget)
 
 import config
-from audio_engine import INST, MASTER, VOCALS, AudioEngine
+from audio_engine import BASS, DRUMS, INST, INST_STEMS, MASTER, N_METERS, OTHER, VOCALS, AudioEngine
 from splitter import SplitJob, StemCache
 from transpose import MAX_SEMITONES, MIN_SEMITONES, Transposer, format_semitones
-from ui.widgets import (DARK_QSS, INST_COLOR, MASTER_COLOR, VOCAL_COLOR, ChannelStrip, WaveformView,
-                        compute_envelope, format_time)
+from ui.widgets import (BASS_COLOR, DRUMS_COLOR, INST_COLOR, MASTER_COLOR, OTHER_COLOR, QSS, TEXT,
+                        TEXT_DIM, VOCAL_COLOR, ChannelStrip, SegmentedToggle, WaveformView,
+                        compute_envelope, format_time, make_icon, ui_font)
 from updater import UpdateChecker
 
+_SILENCE = np.zeros((N_METERS, 2), dtype=np.float32)
+SIMPLE, MULTI = 0, 1
 
-_SILENCE = np.zeros((3, 2), dtype=np.float32)
+SHORTCUTS_HTML = """
+<div style='font-size:12px'>
+<b>Keyboard shortcuts</b><br><br>
+<table cellspacing='0' cellpadding='3'>
+<tr><td style='color:#8B93A7'>Space</td><td>Play / pause</td></tr>
+<tr><td style='color:#8B93A7'>M</td><td>Mute vocals</td></tr>
+<tr><td style='color:#8B93A7'>← &nbsp;→</td><td>Jump 5 seconds</td></tr>
+<tr><td style='color:#8B93A7'>[ &nbsp;] &nbsp;or &nbsp;↓ &nbsp;↑</td><td>Change key (±1 semitone)</td></tr>
+<tr><td style='color:#8B93A7'>Ctrl/⌘ O</td><td>Open a file</td></tr>
+<tr><td style='color:#8B93A7'>Esc</td><td>Leave the link box</td></tr>
+</table><br>
+<span style='color:#8B93A7'>Double-click a fader to reset it to 100 %.<br>
+Drop audio files or links anywhere on the window.</span>
+</div>
+"""
 
 
-def _button(text: str, name: str = "", tip: str = "") -> QPushButton:
+def _button(text: str = "", name: str = "", tip: str = "", icon: str | None = None,
+            icon_color: str = TEXT, icon_size: int = 18) -> QPushButton:
     btn = QPushButton(text)
     if name:
         btn.setObjectName(name)
     if tip:
         btn.setToolTip(tip)
+    if icon:
+        btn.setIcon(make_icon(icon, icon_color, icon_size))
+        btn.setIconSize(btn.iconSize().scaled(icon_size, icon_size, Qt.IgnoreAspectRatio))
     btn.setFocusPolicy(Qt.NoFocus)          # keep Space / M for the shortcuts
     btn.setCursor(Qt.PointingHandCursor)
     return btn
+
+
+def _card() -> QFrame:
+    card = QFrame()
+    card.setObjectName("card")
+    return card
+
+
+def _section(text: str) -> QLabel:
+    lbl = QLabel(text.upper())
+    lbl.setObjectName("section")
+    return lbl
 
 
 class MixerWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(config.APP_NAME)
-        self.setMinimumSize(900, 700)
-        self.resize(1040, 720)
+        self.setMinimumSize(1040, 700)
+        self.resize(1180, 760)
         self.setAcceptDrops(True)
-        self.setStyleSheet(DARK_QSS)
+        self.setStyleSheet(QSS)
+        self.settings = QSettings(config.APP_ID, config.APP_ID)
 
         self.engine = AudioEngine()
         self.transposer = Transposer(self.engine, self)
@@ -53,11 +87,21 @@ class MixerWindow(QMainWindow):
         self.job: SplitJob | None = None
         self.current_key: str | None = None
         self._last_tick = time.perf_counter()
+        self._spinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+        self._spinner_i = 0
+        self._key_busy_msg = ""
+        self._syncing = False
+        self.mode = SIMPLE
 
         self._build_ui()
         self._wire_shortcuts()
         self._refresh_recent()
         self._set_track_loaded(False)
+        try:
+            saved_mode = int(self.settings.value("mixer/mode", SIMPLE))
+        except (TypeError, ValueError):
+            saved_mode = SIMPLE
+        self._apply_mode(saved_mode, remember=False)
 
         if not self.engine.start():
             self._set_status(self.engine.error or "Audio output unavailable", error=True)
@@ -77,205 +121,250 @@ class MixerWindow(QMainWindow):
         root.setObjectName("root")
         self.setCentralWidget(root)
         outer = QVBoxLayout(root)
-        outer.setContentsMargins(16, 14, 16, 14)
-        outer.setSpacing(12)
+        outer.setContentsMargins(20, 18, 20, 18)
+        outer.setSpacing(14)
 
-        # --- update banner -------------------------------------------------
+        outer.addWidget(self._build_banner())
+        outer.addLayout(self._build_top_bar())
+        outer.addLayout(self._build_status_row())
+
+        body = QHBoxLayout()
+        body.setSpacing(14)
+        body.addWidget(self._build_mixer(), 1)
+        body.addWidget(self._build_inspector())
+        outer.addLayout(body, 1)
+        outer.addWidget(self._build_transport())
+
+    def _build_banner(self) -> QFrame:
         self.banner = QFrame()
         self.banner.setObjectName("banner")
         bl = QHBoxLayout(self.banner)
-        bl.setContentsMargins(12, 6, 8, 6)
+        bl.setContentsMargins(14, 6, 8, 6)
         self.banner_label = QLabel()
         self.update_btn = _button("Update Available", "primary")
         self._update_url = ""
         self.update_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(self._update_url)))
         close_btn = _button("✕", tip="Dismiss")
-        close_btn.setFixedWidth(34)
         close_btn.clicked.connect(self.banner.hide)
         bl.addWidget(self.banner_label, 1)
         bl.addWidget(self.update_btn)
         bl.addWidget(close_btn)
         self.banner.hide()
-        outer.addWidget(self.banner)
+        return self.banner
 
-        # --- input bar -----------------------------------------------------
-        input_panel = QFrame()
-        input_panel.setObjectName("panel")
-        ip = QVBoxLayout(input_panel)
-        ip.setContentsMargins(14, 12, 14, 12)
-        ip.setSpacing(10)
-
+    def _build_top_bar(self) -> QHBoxLayout:
         row = QHBoxLayout()
-        row.setSpacing(8)
-        self.browse_btn = _button("Browse File", tip="Open an audio file (or drop one anywhere on the window)")
-        self.browse_btn.clicked.connect(self._browse)
+        row.setSpacing(10)
+
+        self.url_pill = QFrame()
+        self.url_pill.setObjectName("urlPill")
+        pl = QHBoxLayout(self.url_pill)
+        pl.setContentsMargins(12, 2, 4, 2)
+        pl.setSpacing(6)
+        link_icon = QLabel()
+        link_icon.setPixmap(make_icon("link", TEXT_DIM, 16).pixmap(16, 16))
         self.url_edit = QLineEdit()
-        self.url_edit.setPlaceholderText("Paste a YouTube or song link…")
+        self.url_edit.setPlaceholderText("Paste a YouTube or song link, or drop a file anywhere…")
         self.url_edit.setClearButtonEnabled(True)
         self.url_edit.returnPressed.connect(self._split_url)
         self.url_edit.installEventFilter(self)
-        self.split_btn = _button("Split && Load", "primary")
+        self.browse_btn = _button("Open File", tip="Open an audio file  (Ctrl/⌘ O)", icon="folder",
+                                  icon_color=TEXT_DIM, icon_size=16)
+        self.browse_btn.clicked.connect(self._browse)
+        pl.addWidget(link_icon)
+        pl.addWidget(self.url_edit, 1)
+        pl.addWidget(self.browse_btn)
+
+        self.split_btn = _button("Split", "primary", "Download, split into stems and load")
         self.split_btn.clicked.connect(self._split_url)
-        row.addWidget(self.browse_btn)
-        row.addWidget(self.url_edit, 1)
+
+        self.recent_btn = QToolButton()
+        self.recent_btn.setObjectName("ghost")
+        self.recent_btn.setText("Recent")
+        self.recent_btn.setIcon(make_icon("clock", TEXT_DIM, 16))
+        self.recent_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.recent_btn.setPopupMode(QToolButton.InstantPopup)
+        self.recent_btn.setCursor(Qt.PointingHandCursor)
+        self.recent_btn.setFocusPolicy(Qt.NoFocus)
+        self.recent_menu = QMenu(self.recent_btn)
+        self.recent_btn.setMenu(self.recent_menu)
+
+        self.help_btn = _button("?", "round")
+        self.help_btn.setToolTip(SHORTCUTS_HTML)
+        self.help_btn.clicked.connect(
+            lambda: QToolTip.showText(self.help_btn.mapToGlobal(QPoint(-260, 40)), SHORTCUTS_HTML, self.help_btn))
+
+        row.addWidget(self.url_pill, 1)
         row.addWidget(self.split_btn)
-        ip.addLayout(row)
+        row.addWidget(self.recent_btn)
+        row.addWidget(self.help_btn)
+        return row
 
-        row2 = QHBoxLayout()
-        row2.setSpacing(8)
-        recent_lbl = QLabel("Recent")
-        recent_lbl.setObjectName("hint")
-        self.recent_combo = QComboBox()
-        self.recent_combo.setFocusPolicy(Qt.NoFocus)
-        self.recent_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.recent_combo.setMinimumContentsLength(26)
-        self.recent_combo.activated.connect(self._recent_chosen)
-        self.clear_btn = _button("Clear Cache", "danger", "Delete all separated songs from the cache")
-        self.clear_btn.clicked.connect(self._clear_cache)
-        row2.addWidget(recent_lbl)
-        row2.addWidget(self.recent_combo)
-        row2.addWidget(self.clear_btn)
-        row2.addStretch(1)
-        ip.addLayout(row2)
-        outer.addWidget(input_panel)
-
-        # --- now playing / status -----------------------------------------
-        status_row = QHBoxLayout()
-        status_row.setSpacing(10)
-        title_col = QVBoxLayout()
-        title_col.setSpacing(2)
-        self.title_label = QLabel("Drop a song to get started")
-        self.title_label.setObjectName("songTitle")
+    def _build_status_row(self) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        col = QVBoxLayout()
+        col.setSpacing(2)
+        self.title_label = QLabel("No song loaded")
+        self.title_label.setObjectName("h1")
         self.title_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.status_label = QLabel("Drag an audio file onto the window, or paste a link above.")
+        self.status_label = QLabel("Drop an audio file onto the window, or paste a link above.")
         self.status_label.setObjectName("status")
-        title_col.addWidget(self.title_label)
-        title_col.addWidget(self.status_label)
+        col.addWidget(self.title_label)
+        col.addWidget(self.status_label)
         self.progress = QProgressBar()
         self.progress.setTextVisible(False)
-        self.progress.setFixedWidth(220)
+        self.progress.setFixedWidth(180)
         self.progress.hide()
         self.cancel_btn = _button("Cancel", "danger")
         self.cancel_btn.clicked.connect(self._cancel_job)
         self.cancel_btn.hide()
-        status_row.addLayout(title_col, 1)
-        status_row.addWidget(self.progress, 0, Qt.AlignVCenter)
-        status_row.addWidget(self.cancel_btn, 0, Qt.AlignVCenter)
-        outer.addLayout(status_row)
+        row.addLayout(col, 1)
+        row.addWidget(self.progress, 0, Qt.AlignVCenter)
+        row.addWidget(self.cancel_btn, 0, Qt.AlignVCenter)
+        return row
 
-        # --- mixer -----------------------------------------------------------
-        mixer = QHBoxLayout()
-        mixer.setSpacing(12)
-        self.vocal_strip = ChannelStrip("Vocals", VOCAL_COLOR)
-        self.inst_strip = ChannelStrip("Instrumental", INST_COLOR)
-        self.master_strip = ChannelStrip("Master", MASTER_COLOR, with_buttons=False)
-        self.strips = {VOCALS: self.vocal_strip, INST: self.inst_strip, MASTER: self.master_strip}
+    def _build_mixer(self) -> QFrame:
+        self.mixer_card = _card()
+        lay = QVBoxLayout(self.mixer_card)
+        lay.setContentsMargins(18, 14, 18, 14)
+        lay.setSpacing(10)
 
-        self.vocal_strip.gainChanged.connect(lambda g: setattr(self.engine, "vocal_gain", g))
-        self.inst_strip.gainChanged.connect(lambda g: setattr(self.engine, "inst_gain", g))
-        self.master_strip.gainChanged.connect(lambda g: setattr(self.engine, "master_gain", g))
-        self.vocal_strip.muteToggled.connect(lambda on: self._set_flag("vocal_mute", on))
-        self.inst_strip.muteToggled.connect(lambda on: self._set_flag("inst_mute", on))
-        self.vocal_strip.soloToggled.connect(lambda on: self._set_flag("vocal_solo", on))
-        self.inst_strip.soloToggled.connect(lambda on: self._set_flag("inst_solo", on))
+        head = QHBoxLayout()
+        head.addWidget(_section("Mixer"))
+        head.addStretch(1)
+        self.mode_toggle = SegmentedToggle(["Simple", "4 Stems"])
+        self.mode_toggle.currentChanged.connect(self._apply_mode)
+        head.addWidget(self.mode_toggle)
+        lay.addLayout(head)
 
-        presets = QFrame()
-        presets.setObjectName("panel")
-        presets.setFixedWidth(200)
-        pl = QVBoxLayout(presets)
-        pl.setContentsMargins(12, 12, 12, 12)
-        pl.setSpacing(8)
-        ktitle = QLabel("KEY / TRANSPOSE")
-        ktitle.setObjectName("stripTitle")
-        ktitle.setAlignment(Qt.AlignCenter)
-        pl.addWidget(ktitle)
-        krow = QHBoxLayout()
-        krow.setSpacing(6)
-        self.key_down_btn = _button("−", "keyStep", "Key down one semitone  ( [  or  ↓ )")
-        self.key_up_btn = _button("+", "keyStep", "Key up one semitone  ( ]  or  ↑ )")
-        self.key_readout = _button("0 st", "keyReadout", "Click to reset to the original key")
+        self.strips = {
+            VOCALS: ChannelStrip("Vocals", VOCAL_COLOR),
+            INST: ChannelStrip("Instrumental", INST_COLOR),
+            DRUMS: ChannelStrip("Drums", DRUMS_COLOR),
+            BASS: ChannelStrip("Bass", BASS_COLOR),
+            OTHER: ChannelStrip("Other", OTHER_COLOR),
+            MASTER: ChannelStrip("Master", MASTER_COLOR),
+        }
+        self.strips[INST].setFixedWidth(112)
+        for idx, strip in self.strips.items():
+            strip.gainChanged.connect(lambda g, i=idx: self._on_gain(i, g))
+            strip.muteToggled.connect(lambda on, i=idx: self._on_mute(i, on))
+
+        strips_row = QHBoxLayout()
+        strips_row.setSpacing(6)
+        strips_row.addStretch(1)
+        for idx in (VOCALS, INST, DRUMS, BASS, OTHER):
+            strips_row.addWidget(self.strips[idx])
+        divider = QFrame()
+        divider.setObjectName("divider")
+        divider.setFixedWidth(1)
+        strips_row.addSpacing(10)
+        strips_row.addWidget(divider)
+        strips_row.addSpacing(10)
+        strips_row.addWidget(self.strips[MASTER])
+        strips_row.addStretch(1)
+        lay.addLayout(strips_row, 1)
+        self.drop_cards = [self.mixer_card]
+        return self.mixer_card
+
+    def _build_inspector(self) -> QWidget:
+        col = QWidget()
+        col.setFixedWidth(250)
+        cl = QVBoxLayout(col)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(14)
+
+        key_card = _card()
+        kl = QVBoxLayout(key_card)
+        kl.setContentsMargins(16, 14, 16, 14)
+        kl.setSpacing(10)
+        kl.addWidget(_section("Key / Transpose"))
+        stepper = QFrame()
+        stepper.setObjectName("stepper")
+        sl = QHBoxLayout(stepper)
+        sl.setContentsMargins(4, 4, 4, 4)
+        sl.setSpacing(4)
+        self.key_down_btn = _button("−", tip="Down one semitone  ( [  or  ↓ )")
+        self.key_up_btn = _button("+", tip="Up one semitone  ( ]  or  ↑ )")
+        self.key_readout = _button("0 st", "keyReadout", "Click to go back to the original key")
+        self.key_readout.setFont(ui_font(None, None, tabular=True))
         self.key_down_btn.clicked.connect(lambda: self.transpose_step(-1))
         self.key_up_btn.clicked.connect(lambda: self.transpose_step(1))
         self.key_readout.clicked.connect(lambda: self.transpose_to(0))
-        krow.addWidget(self.key_down_btn)
-        krow.addWidget(self.key_readout, 1)
-        krow.addWidget(self.key_up_btn)
-        pl.addLayout(krow)
-        self.key_status = QLabel("")
-        self.key_status.setObjectName("keyStatus")
-        self.key_status.setAlignment(Qt.AlignCenter)
+        sl.addWidget(self.key_down_btn)
+        sl.addWidget(self.key_readout, 1)
+        sl.addWidget(self.key_up_btn)
+        kl.addWidget(stepper)
+        self.key_status = QLabel("Tempo stays the same")
+        self.key_status.setObjectName("muted")
         self.key_status.setFixedHeight(16)
-        pl.addWidget(self.key_status)
-        self._spinner_frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-        self._spinner_i = 0
-        self._key_busy_msg = ""
-        pl.addSpacing(6)
+        kl.addWidget(self.key_status)
+        cl.addWidget(key_card)
 
-        ptitle = QLabel("QUICK PRESETS")
-        ptitle.setObjectName("stripTitle")
-        ptitle.setAlignment(Qt.AlignCenter)
-        pl.addWidget(ptitle)
+        presets_card = _card()
+        pl = QVBoxLayout(presets_card)
+        pl.setContentsMargins(16, 14, 16, 14)
+        pl.setSpacing(8)
+        pl.addWidget(_section("Presets"))
         self.preset_btns = {}
-        for key, text, tip in (("original", "🎵  Original", "Vocals and instrumental at 100 %"),
-                               ("minus", "🎤  Minus (No Vocals)", "Instrumental only – sing along"),
-                               ("vocals", "🗣  Vocals Only", "Isolated vocal track")):
+        for key, text, tip in (("original", "Original", "Every stem at 100 %"),
+                               ("minus", "Minus  ·  no vocals", "Vocals muted, instruments at 100 %"),
+                               ("vocals", "Vocals only", "Vocals at 100 %, instruments muted")):
             btn = _button(text, "preset", tip)
             btn.setCheckable(True)
             btn.clicked.connect(lambda _=False, k=key: self.apply_preset(k))
             pl.addWidget(btn)
             self.preset_btns[key] = btn
-        pl.addStretch(1)
-        hint = QLabel("Space play · M mute vocals\n← → jump 5 s\n[ ] or ↓ ↑ change key\nDouble-click a fader to reset")
-        hint.setObjectName("hint")
-        hint.setWordWrap(True)
-        pl.addWidget(hint)
+        cl.addWidget(presets_card)
+        cl.addStretch(1)
+        return col
 
-        mixer.addWidget(self.vocal_strip, 1)
-        mixer.addWidget(self.inst_strip, 1)
-        mixer.addWidget(self.master_strip, 1)
-        mixer.addWidget(presets)
-        self.mixer_area = QWidget()
-        self.mixer_area.setLayout(mixer)
-        self.mixer_area.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        outer.addWidget(self.mixer_area, 1)
-
-        # --- transport -------------------------------------------------------
-        transport = QFrame()
-        transport.setObjectName("panel")
-        tl = QVBoxLayout(transport)
-        tl.setContentsMargins(14, 12, 14, 12)
-        tl.setSpacing(10)
+    def _build_transport(self) -> QFrame:
+        card = _card()
+        tl = QVBoxLayout(card)
+        tl.setContentsMargins(18, 14, 18, 12)
+        tl.setSpacing(8)
         self.waveform = WaveformView()
         self.waveform.seekRequested.connect(self._seek_fraction)
         tl.addWidget(self.waveform)
 
         tr = QHBoxLayout()
-        tr.setSpacing(8)
+        tr.setSpacing(6)
         self.time_label = QLabel("0:00")
         self.time_label.setObjectName("time")
-        self.time_label.setMinimumWidth(56)
-        self.back_btn = _button("−5s", "transport", "Jump back 5 s  (←)")
-        self.back_btn.clicked.connect(lambda: self.engine.jump(-config.SEEK_STEP_SECONDS))
-        self.play_btn = _button("▶", "play", "Play / Pause  (Space)")
-        self.play_btn.clicked.connect(self.toggle_play)
-        self.stop_btn = _button("■", "transport", "Stop")
-        self.stop_btn.clicked.connect(self.stop)
-        self.fwd_btn = _button("+5s", "transport", "Jump forward 5 s  (→)")
-        self.fwd_btn.clicked.connect(lambda: self.engine.jump(config.SEEK_STEP_SECONDS))
+        self.time_label.setFont(ui_font(None, None, tabular=True))
+        self.time_label.setMinimumWidth(64)
         self.total_label = QLabel("0:00")
         self.total_label.setObjectName("time")
-        self.total_label.setMinimumWidth(56)
+        self.total_label.setFont(ui_font(None, None, tabular=True))
+        self.total_label.setMinimumWidth(64)
         self.total_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.stop_btn = _button(name="icon", tip="Stop", icon="stop", icon_color=TEXT_DIM, icon_size=18)
+        self.back_btn = _button(name="icon", tip="Back 5 s  (←)", icon="back5", icon_color=TEXT_DIM, icon_size=22)
+        self.play_btn = _button(name="play", tip="Play / Pause  (Space)", icon="play", icon_color="#FFFFFF",
+                                icon_size=22)
+        self.fwd_btn = _button(name="icon", tip="Forward 5 s  (→)", icon="fwd5", icon_color=TEXT_DIM, icon_size=22)
+        self._play_icon = make_icon("play", "#FFFFFF", 22)
+        self._pause_icon = make_icon("pause", "#FFFFFF", 22)
+        self._showing_pause = False
+        self.stop_btn.clicked.connect(self.stop)
+        self.back_btn.clicked.connect(lambda: self._jump(-config.SEEK_STEP_SECONDS))
+        self.play_btn.clicked.connect(self.toggle_play)
+        self.fwd_btn.clicked.connect(lambda: self._jump(config.SEEK_STEP_SECONDS))
         tr.addWidget(self.time_label)
         tr.addStretch(1)
-        for b in (self.back_btn, self.play_btn, self.stop_btn, self.fwd_btn):
-            tr.addWidget(b)
+        tr.addWidget(self.stop_btn)
+        tr.addWidget(self.back_btn)
+        tr.addSpacing(6)
+        tr.addWidget(self.play_btn)
+        tr.addSpacing(6)
+        tr.addWidget(self.fwd_btn)
+        tr.addSpacing(42)                 # balances the stop button so play sits centred
         tr.addStretch(1)
         tr.addWidget(self.total_label)
         tl.addLayout(tr)
-        outer.addWidget(transport)
-
-        self.drop_panels = [input_panel, transport]
+        return card
 
     def _wire_shortcuts(self) -> None:
         def sc(key, fn):
@@ -285,8 +374,8 @@ class MixerWindow(QMainWindow):
 
         sc(Qt.Key_Space, self.toggle_play)
         sc(Qt.Key_M, self.toggle_vocal_mute)
-        sc(Qt.Key_Left, lambda: self.engine.jump(-config.SEEK_STEP_SECONDS))
-        sc(Qt.Key_Right, lambda: self.engine.jump(config.SEEK_STEP_SECONDS))
+        sc(Qt.Key_Left, lambda: self._jump(-config.SEEK_STEP_SECONDS))
+        sc(Qt.Key_Right, lambda: self._jump(config.SEEK_STEP_SECONDS))
         sc(QKeySequence.Open, self._browse)
         sc(Qt.Key_BracketLeft, lambda: self.transpose_step(-1))
         sc(Qt.Key_BracketRight, lambda: self.transpose_step(1))
@@ -294,10 +383,13 @@ class MixerWindow(QMainWindow):
         sc(Qt.Key_Up, lambda: self.transpose_step(1))
 
     def eventFilter(self, obj, event):
-        # Escape leaves the URL box so Space / M work again
-        if obj is self.url_edit and event.type() == QEvent.KeyPress and event.key() == Qt.Key_Escape:
-            self.url_edit.clearFocus()
-            return True
+        if obj is self.url_edit:
+            if event.type() == QEvent.KeyPress and event.key() == Qt.Key_Escape:
+                self.url_edit.clearFocus()
+                return True
+            if event.type() in (QEvent.FocusIn, QEvent.FocusOut):
+                self.url_pill.setProperty("focus", event.type() == QEvent.FocusIn)
+                self._repolish(self.url_pill)
         return super().eventFilter(obj, event)
 
     def mousePressEvent(self, event) -> None:
@@ -306,41 +398,103 @@ class MixerWindow(QMainWindow):
             focus.clearFocus()
         super().mousePressEvent(event)
 
+    @staticmethod
+    def _repolish(widget) -> None:
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+
     # ================================================================== mixer
-    def _set_flag(self, name: str, on: bool) -> None:
-        setattr(self.engine, name, on)
-        self._sync_preset_buttons()
+    def _on_gain(self, idx: int, gain: float) -> None:
+        if idx == MASTER:
+            self.engine.master_gain = gain
+        elif idx == INST:
+            self.engine.group_gain = gain
+        else:
+            self.engine.stem_gain[idx] = gain
+        if not self._syncing:
+            self._sync_preset_buttons()
+
+    def _on_mute(self, idx: int, on: bool) -> None:
+        if idx == MASTER:
+            self.engine.master_mute = on
+        elif idx == INST:
+            self.engine.group_mute = on
+        else:
+            self.engine.stem_mute[idx] = on
+        if not self._syncing:
+            self._sync_preset_buttons()
 
     def toggle_vocal_mute(self) -> None:
-        self.vocal_strip.set_muted(not self.vocal_strip.is_muted())
+        strip = self.strips[VOCALS]
+        strip.set_muted(not strip.is_muted())
+
+    def _apply_mode(self, mode: int, remember: bool = True) -> None:
+        """Switch Simple <-> 4 Stems without changing what you hear."""
+        mode = MULTI if mode == MULTI else SIMPLE
+        inst = self.strips[INST]
+        self._syncing = True
+        if mode == MULTI:
+            # Fold the Instrumental group fader and mute into the three stems
+            group = inst.percent()
+            for idx in INST_STEMS:
+                s = self.strips[idx]
+                s.set_percent(min(150, round(s.percent() * group / 100)))
+                if inst.is_muted():
+                    s.set_muted(True)
+            inst.set_percent(100)
+            inst.set_muted(False)
+        elif all(self.strips[i].is_muted() for i in INST_STEMS):
+            # All three muted reads as the Instrumental group being muted
+            for i in INST_STEMS:
+                self.strips[i].set_muted(False)
+            inst.set_muted(True)
+        self._syncing = False
+        inst.setVisible(mode == SIMPLE)
+        for idx in INST_STEMS:
+            self.strips[idx].setVisible(mode == MULTI)
+        self.mode_toggle.setCurrentIndex(mode, emit=False)
+        self.mode = mode
+        if remember:
+            self.settings.setValue("mixer/mode", mode)
+        self._sync_preset_buttons()
 
     def apply_preset(self, name: str) -> None:
-        self.vocal_strip.set_solo(False)
-        self.inst_strip.set_solo(False)
+        self._syncing = True
+        vocals, inst = self.strips[VOCALS], self.strips[INST]
+        stems = [self.strips[i] for i in INST_STEMS]
         if name == "original":
-            self.vocal_strip.set_percent(100)
-            self.inst_strip.set_percent(100)
-            self.vocal_strip.set_muted(False)
-            self.inst_strip.set_muted(False)
+            for s in (vocals, inst, *stems):
+                s.set_percent(100)
+                s.set_muted(False)
         elif name == "minus":
-            self.inst_strip.set_percent(100)
-            self.vocal_strip.set_muted(True)
-            self.inst_strip.set_muted(False)
+            vocals.set_muted(True)
+            for s in (inst, *stems):
+                s.set_percent(100)
+                s.set_muted(False)
         elif name == "vocals":
-            self.vocal_strip.set_percent(100)
-            self.vocal_strip.set_muted(False)
-            self.inst_strip.set_muted(True)
+            vocals.set_percent(100)
+            vocals.set_muted(False)
+            if self.mode == SIMPLE:
+                inst.set_muted(True)
+                for s in stems:
+                    s.set_muted(False)
+            else:
+                inst.set_muted(False)
+                for s in stems:
+                    s.set_muted(True)
+        self._syncing = False
         self._sync_preset_buttons()
 
     def _sync_preset_buttons(self) -> None:
-        v, i, _ = self.engine.target_gains()
+        g = self.engine.target_gains()
+        v, inst = g[VOCALS], [g[i] for i in INST_STEMS]
         state = {
-            "original": v == 1.0 and i == 1.0,
-            "minus": v == 0.0 and i > 0.0,
-            "vocals": v > 0.0 and i == 0.0,
+            "original": v == 1.0 and all(x == 1.0 for x in inst),
+            "minus": v == 0.0 and all(x > 0.0 for x in inst),
+            "vocals": v > 0.0 and all(x == 0.0 for x in inst),
         }
         for key, btn in self.preset_btns.items():
-            btn.setChecked(state[key])
+            btn.setChecked(bool(state[key]))
 
     # ============================================================== transpose
     def transpose_step(self, delta: int) -> None:
@@ -356,8 +510,7 @@ class MixerWindow(QMainWindow):
         st = self.transposer.semitones
         self.key_readout.setText(format_semitones(st))
         self.key_readout.setProperty("shifted", st != 0)
-        self.key_readout.style().unpolish(self.key_readout)
-        self.key_readout.style().polish(self.key_readout)
+        self._repolish(self.key_readout)
         loaded = self.engine.has_track
         self.key_down_btn.setEnabled(loaded and st > MIN_SEMITONES)
         self.key_up_btn.setEnabled(loaded and st < MAX_SEMITONES)
@@ -365,8 +518,10 @@ class MixerWindow(QMainWindow):
 
     def _on_key_busy(self, busy: bool, message: str) -> None:
         self._key_busy_msg = message if busy else ""
+        self.key_status.setObjectName("keyStatus" if busy else "muted")
         if not busy:
-            self.key_status.setText("")
+            self.key_status.setText("Tempo stays the same")
+        self._repolish(self.key_status)
 
     # ============================================================== transport
     def toggle_play(self) -> None:
@@ -380,6 +535,10 @@ class MixerWindow(QMainWindow):
     def stop(self) -> None:
         self.engine.stop()
 
+    def _jump(self, delta: float) -> None:
+        if self.engine.has_track:
+            self.engine.jump(delta)
+
     def _seek_fraction(self, fraction: float) -> None:
         if self.engine.has_track:
             self.engine.seek(fraction * self.engine.duration)
@@ -391,19 +550,20 @@ class MixerWindow(QMainWindow):
         peaks = self.engine.consume_peaks()
         rms = self.engine.rms if self.engine.is_playing else _SILENCE
         for idx, strip in self.strips.items():
-            strip.meter.update_levels(rms[idx], peaks[idx], dt)
+            if strip.isVisible():
+                strip.meter.update_levels(rms[idx], peaks[idx], dt)
 
         if self.engine.has_track:
             pos, dur = self.engine.position, self.engine.duration
             self.time_label.setText(format_time(pos))
             self.waveform.set_fraction(pos / dur if dur else 0.0)
         if self._key_busy_msg:
-            self._spinner_i = (self._spinner_i + 1) % (len(self._spinner_frames) * 4)
-            self.key_status.setText(f"{self._spinner_frames[self._spinner_i // 4]}  {self._key_busy_msg}")
+            self._spinner_i = (self._spinner_i + 1) % (len(self._spinner) * 4)
+            self.key_status.setText(f"{self._spinner[self._spinner_i // 4]}  {self._key_busy_msg}")
         playing = self.engine.is_playing
-        label = "❚❚" if playing else "▶"
-        if self.play_btn.text() != label:
-            self.play_btn.setText(label)
+        if playing != self._showing_pause:
+            self._showing_pause = playing
+            self.play_btn.setIcon(self._pause_icon if playing else self._play_icon)
 
     # ================================================================= inputs
     def dragEnterEvent(self, event) -> None:
@@ -443,10 +603,9 @@ class MixerWindow(QMainWindow):
         return None
 
     def _set_drop_highlight(self, on: bool) -> None:
-        for panel in self.drop_panels:
-            panel.setProperty("dropActive", on)
-            panel.style().unpolish(panel)
-            panel.style().polish(panel)
+        for card in self.drop_cards:
+            card.setProperty("dropActive", on)
+            self._repolish(card)
 
     def _browse(self) -> None:
         if self.job is not None:
@@ -467,27 +626,27 @@ class MixerWindow(QMainWindow):
         self.url_edit.clearFocus()
         self.start_job("url", url)
 
-    def _recent_chosen(self, index: int) -> None:
-        key = self.recent_combo.itemData(index)
-        if key and key != self.current_key:
-            self.start_job("cache", key)
-
     def _refresh_recent(self) -> None:
-        self.recent_combo.blockSignals(True)
-        self.recent_combo.clear()
+        menu = self.recent_menu
+        menu.clear()
         entries = self.cache.recent()
         if not entries:
-            self.recent_combo.addItem("No songs yet", None)
-            self.recent_combo.setEnabled(False)
-        else:
-            self.recent_combo.setEnabled(self.job is None)
-            for e in entries:
-                self.recent_combo.addItem(e.title, e.key)
-                self.recent_combo.setItemData(self.recent_combo.count() - 1, e.source, Qt.ToolTipRole)
-            idx = self.recent_combo.findData(self.current_key)
-            self.recent_combo.setCurrentIndex(max(0, idx))
-        self.recent_combo.blockSignals(False)
-        self.clear_btn.setEnabled(bool(entries) and self.job is None)
+            act = menu.addAction("No songs yet")
+            act.setEnabled(False)
+        for e in entries:
+            label = e.title if len(e.title) <= 60 else e.title[:57] + "…"
+            act = menu.addAction(("●  " if e.key == self.current_key else "     ") + label)
+            act.setToolTip(e.source)
+            act.triggered.connect(lambda _=False, k=e.key: self._recent_chosen(k))
+        menu.addSeparator()
+        clear = menu.addAction("Clear cache…")
+        clear.setEnabled(bool(entries) and self.job is None)
+        clear.triggered.connect(self._clear_cache)
+        self.recent_btn.setEnabled(self.job is None)
+
+    def _recent_chosen(self, key: str) -> None:
+        if key and key != self.current_key:
+            self.start_job("cache", key)
 
     def _clear_cache(self) -> None:
         try:
@@ -504,8 +663,8 @@ class MixerWindow(QMainWindow):
         self.transposer.clear()
         self.cache.clear()
         self.current_key = None
-        self.waveform.set_envelopes(None, None, 0)
-        self.title_label.setText("Drop a song to get started")
+        self.waveform.set_envelope(None, 0)
+        self.title_label.setText("No song loaded")
         self._set_status("Cache cleared.")
         self._set_track_loaded(False)
         self._refresh_recent()
@@ -513,7 +672,7 @@ class MixerWindow(QMainWindow):
     # =================================================================== jobs
     def start_job(self, kind: str, value: str) -> None:
         if self.job is not None:
-            self._set_status("Still working on the previous song – cancel it first.", error=True)
+            self._set_status("Still working on the previous song. Cancel it first.", error=True)
             return
         if not self.engine.start():
             self._set_status(self.engine.error or "Audio output unavailable", error=True)
@@ -544,12 +703,13 @@ class MixerWindow(QMainWindow):
             self.progress.setRange(0, 1000)
             self.progress.setValue(int(value * 1000))
 
-    def _on_ready(self, entry, vocals, inst) -> None:
-        self.engine.load_arrays(vocals, inst)
+    def _on_ready(self, entry, stems) -> None:
+        self.engine.load_arrays(stems)
         self.transposer.set_track(entry.key)
         self.current_key = entry.key
         self.title_label.setText(entry.title)
-        self.waveform.set_envelopes(compute_envelope(vocals), compute_envelope(inst), self.engine.duration)
+        mix = stems[0] + stems[1] + stems[2] + stems[3]
+        self.waveform.set_envelope(compute_envelope(mix), self.engine.duration)
         self.total_label.setText(format_time(self.engine.duration))
         self.time_label.setText("0:00")
         self._set_track_loaded(True)
@@ -559,16 +719,12 @@ class MixerWindow(QMainWindow):
     def _on_failed(self, message: str) -> None:
         self._set_status(message, error=True)
         if not self.engine.has_track:
-            self.title_label.setText("Drop a song to get started")
+            self.title_label.setText("No song loaded")
 
     def _on_cancelled(self) -> None:
         self._set_status("Cancelled.")
-        if not self.engine.has_track:
-            self.title_label.setText("Drop a song to get started")
-        else:
-            entry = self.cache.get(self.current_key) if self.current_key else None
-            if entry:
-                self.title_label.setText(entry.title)
+        entry = self.cache.get(self.current_key) if self.current_key else None
+        self.title_label.setText(entry.title if entry and self.engine.has_track else "No song loaded")
 
     def _on_job_finished(self) -> None:
         job, self.job = self.job, None
@@ -582,7 +738,7 @@ class MixerWindow(QMainWindow):
         self.progress.setVisible(busy)
         self.cancel_btn.setVisible(busy)
         self.cancel_btn.setEnabled(busy)
-        for w in (self.browse_btn, self.split_btn, self.recent_combo, self.clear_btn):
+        for w in (self.browse_btn, self.split_btn, self.recent_btn):
             w.setEnabled(not busy)
         if busy:
             self.progress.setRange(0, 0)
@@ -590,8 +746,7 @@ class MixerWindow(QMainWindow):
     def _set_track_loaded(self, loaded: bool) -> None:
         for w in (self.play_btn, self.stop_btn, self.back_btn, self.fwd_btn):
             w.setEnabled(loaded)
-        if hasattr(self, "transposer"):
-            self._update_key_ui()
+        self._update_key_ui()
         if not loaded:
             self.total_label.setText("0:00")
             self.time_label.setText("0:00")
@@ -600,11 +755,10 @@ class MixerWindow(QMainWindow):
         self.status_label.setText(text)
         self.status_label.setToolTip(text if error else "")
         self.status_label.setProperty("error", error)
-        self.status_label.style().unpolish(self.status_label)
-        self.status_label.style().polish(self.status_label)
+        self._repolish(self.status_label)
 
     def _show_update(self, version: str, url: str) -> None:
-        self.banner_label.setText(f"Version {version} is available (you have {config.APP_VERSION}).")
+        self.banner_label.setText(f"Vocal Mixer {version} is available. You have {config.APP_VERSION}.")
         self._update_url = url
         self.banner.show()
 

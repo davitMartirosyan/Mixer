@@ -15,6 +15,7 @@ def main() -> int:
 
     import config
     from ui.mixer_window import MixerWindow
+    from ui.widgets import apply_app_font
 
     if hasattr(Qt, "HighDpiScaleFactorRoundingPolicy"):
         QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
@@ -23,6 +24,7 @@ def main() -> int:
     app.setApplicationVersion(config.APP_VERSION)
     app.setOrganizationName(config.APP_ID)
     app.setStyle("Fusion")
+    apply_app_font(app)
     icon_path = config.resource_path("assets", "icon.png")
     if icon_path.exists():
         app.setWindowIcon(QIcon(str(icon_path)))

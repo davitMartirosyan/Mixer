@@ -7,7 +7,7 @@ from pathlib import Path
 
 APP_NAME = "Vocal Mixer"
 APP_ID = "VocalMixer"            # folder name used for cache / settings
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 GITHUB_REPO = "davitMartirosyan/Mixer"  # update checker reads this repo's Releases
 
 # Audio
