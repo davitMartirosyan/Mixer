@@ -129,6 +129,13 @@ class Transposer(QObject):
         self.keyApplied.emit(semitones)
         return semitones
 
+    def cached(self, semitones: int):
+        """Fully shifted stems for the current track, if already rendered (else None)."""
+        with self._lock:
+            if self._track_key is None:
+                return None
+            return self._cache.get((self._track_key, semitones))
+
     def shutdown(self) -> None:
         with self._lock:
             self._gen += 1

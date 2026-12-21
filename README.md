@@ -37,6 +37,12 @@ export step: just load, split, and sing.
 - **Presets:** `Original`, `Minus` (no vocals) and `Vocals only`. They work in both views.
 - **Transport:** Play/Pause, Stop, −5s / +5s, and a clickable, draggable
   waveform with elapsed and total time.
+- **Export Mix:** the button at the bottom right of the transport bar saves
+  exactly what you hear (view, faders, mutes, master and key) as an
+  **MP3 (320 kbps)** or a **WAV (16-bit, 44.1 kHz)** file. The name is filled in
+  for you (`<song>_mix`, or `<song>_minus` when the vocals are off), and the app
+  remembers your last folder. Export runs in the background and works offline,
+  so playback keeps going. When it finishes, **Show in Folder** opens the file's location.
 - **Shortcuts:** `Space` plays or pauses, `M` mutes the vocals, `←`/`→` jump
   5 s, `[`/`]` or `↓`/`↑` change the key, and `Ctrl/Cmd+O` opens a file. Press `Esc` to leave the link box.
 - **Languages:** English (default) and Armenian (Հայերեն). Switch from the
@@ -101,9 +107,11 @@ new app over the old one. Your cached songs are kept.
 | `audio_engine.py` | `sounddevice.OutputStream` callback mixes the four stems (`vocals·gV + (drums·gD + bass·gB + other·gO)·gInst`) × master and applies a soft clipper. Gains ramp across each ~10 ms block, so faders, mutes and presets respond instantly without clicks. The callback also computes RMS and peak levels for the meters. |
 | `splitter.py` | `SplitJob` (`QThread`): runs yt-dlp → Demucs (4 stems) → cache → loads the stems. Demucs runs in a child process, so **Cancel** stops it at once. It picks CUDA → MPS (Apple Silicon) → CPU and falls back to CPU if the GPU fails. |
 | `transpose.py` | Pitch shifting on a background thread. It shifts a window around the playhead first, then the whole song, and swaps buffers in the engine without moving the playhead. Keeps an LRU cache of shifted pairs per key. |
+| `exporter.py` | Offline render on a `QThread`: the current gains × stems (pitch-shifted when the key isn't 0, reusing the transpose cache when it can) → the same soft clipper as playback plus a peak ceiling → 16-bit WAV, or MP3 through the bundled ffmpeg (`libmp3lame -b:a 320k`). It writes to a temp file first, so a failed export never leaves a partial file. |
 | `i18n.py` | English and Armenian UI strings; `tr("key")` picks the current language. |
 | `updater.py` | Asynchronous GitHub "latest release" check; fails silently. |
 | `ui/mixer_window.py` | Main window, drag & drop, shortcuts, job wiring, 60 FPS meter timer. |
+| `ui/export_dialog.py` | The dark Export Mix dialog (name, folder, format, summary). |
 | `ui/widgets.py` | Dark QSS theme, custom-painted VU meters, faders, channel strips and waveform. |
 
 FFmpeg comes from `imageio-ffmpeg` (`imageio_ffmpeg.get_ffmpeg_exe()`), so nobody
@@ -183,7 +191,7 @@ builds are over GitHub's 2 GB release-asset limit. For GPU speed on NVIDIA,
 build locally with a CUDA PyTorch installed.
 
 Each release contains a Windows setup.exe (Inno Setup), a macOS .dmg and a Linux
-AppImage. Before packaging, CI runs a real split inside each packaged app
+AppImage. Before packaging, CI runs a real split, a pitch shift and a WAV + MP3 export inside each packaged app
 (`--self-test`).
 
 ## Troubleshooting

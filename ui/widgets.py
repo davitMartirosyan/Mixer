@@ -117,6 +117,12 @@ QProgressBar::chunk {{ background: {ACCENT}; border-radius: 2px; }}
 #muted {{ color: {TEXT_FAINT}; font-size: 12px; }}
 #keyStatus {{ color: #9DBDFF; font-size: 11px; }}
 #time {{ color: {TEXT_DIM}; font-size: 12px; }}
+QDialog#exportDialog {{ background: {CARD}; }}
+QLineEdit#field {{ background: #0E1117; border: 1px solid {BORDER}; border-radius: 10px; padding: 8px 10px;
+    selection-background-color: {ACCENT}; selection-color: white; }}
+QLineEdit#field:focus {{ border: 1px solid rgba(79,140,255,0.65); }}
+#summary {{ background: #0E1117; border: 1px solid {BORDER}; border-radius: 12px; }}
+QMessageBox {{ background: {CARD}; }}
 #banner {{ background: rgba(79,140,255,0.10); border: 1px solid rgba(79,140,255,0.35); border-radius: 12px; }}
 #banner QLabel {{ color: #CFE0FF; }}
 """
@@ -268,6 +274,19 @@ def paint_icon(p: QPainter, kind: str, r: QRectF, color: QColor) -> None:
         p.setPen(pen)
         p.drawLine(QPointF(x0 + w * 0.3, y0 + h * 0.42), QPointF(x0 + w * 0.5, y0 + h * 0.6))
         p.drawLine(QPointF(x0 + w * 0.5, y0 + h * 0.6), QPointF(x0 + w * 0.7, y0 + h * 0.42))
+    elif kind == "export":
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        cx = x0 + w * 0.5
+        p.drawLine(QPointF(cx, y0 + h * 0.14), QPointF(cx, y0 + h * 0.60))
+        p.drawLine(QPointF(cx, y0 + h * 0.60), QPointF(cx - w * 0.17, y0 + h * 0.43))
+        p.drawLine(QPointF(cx, y0 + h * 0.60), QPointF(cx + w * 0.17, y0 + h * 0.43))
+        path = QPainterPath()
+        path.moveTo(x0 + w * 0.16, y0 + h * 0.62)
+        path.lineTo(x0 + w * 0.16, y0 + h * 0.84)
+        path.lineTo(x0 + w * 0.84, y0 + h * 0.84)
+        path.lineTo(x0 + w * 0.84, y0 + h * 0.62)
+        p.drawPath(path)
     elif kind == "clock":
         p.setPen(pen)
         p.setBrush(Qt.NoBrush)

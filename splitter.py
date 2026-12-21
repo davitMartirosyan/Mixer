@@ -351,8 +351,12 @@ def self_test(report_path: str | None = None, timeout: float = 900.0) -> int:
             proc.terminate()
         proc.join(timeout=5)
         shutil.rmtree(tmp, ignore_errors=True)
+        from exporter import self_test_export
+
+        ok = self_test_export(lines) and ok
     except BaseException as exc:
         lines.append(f"ERROR: {type(exc).__name__}: {exc}")
+        ok = False
     lines.append("SELF-TEST PASSED" if ok else "SELF-TEST FAILED")
     text = "\n".join(lines) + "\n"
     if report_path:

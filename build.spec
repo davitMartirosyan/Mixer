@@ -26,7 +26,7 @@ hiddenimports += collect_submodules("demucs")
 # `numpy.core.*` paths. NumPy 2 keeps them as shim modules that nothing imports
 # statically, so PyInstaller would drop them and torch.load would fail.
 hiddenimports += collect_submodules("numpy.core") + collect_submodules("numpy._core")
-hiddenimports += ["sounddevice", "soundfile", "_sounddevice_data", "_soundfile_data", "yaml", "certifi", "dora", "dora.log"]
+hiddenimports += ["sounddevice", "soundfile", "_sounddevice_data", "_soundfile_data", "yaml", "certifi", "dora", "dora.log", "exporter", "transpose"]
 
 # imageio-ffmpeg ships a static ffmpeg executable: make sure it is bundled
 try:

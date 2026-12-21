@@ -5,15 +5,17 @@ import time
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QEvent, QPoint, QSettings, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QPoint, QSettings, Qt, QThread, QTimer, QUrl
 from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-                               QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton,
+from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+                               QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QSizePolicy,
                                QToolButton, QToolTip, QVBoxLayout, QWidget)
 
 import config
 from audio_engine import BASS, DRUMS, INST, INST_STEMS, MASTER, N_METERS, OTHER, VOCALS, AudioEngine
+from exporter import ExportJob, ExportSettings, default_export_name, reveal_in_folder
 from splitter import SplitJob, StemCache
+from ui.export_dialog import ExportDialog
 from transpose import MAX_SEMITONES, MIN_SEMITONES, Transposer, format_semitones
 from ui.widgets import (BASS_COLOR, DRUMS_COLOR, INST_COLOR, MASTER_COLOR, OTHER_COLOR, QSS, TEXT,
                         TEXT_DIM, VOCAL_COLOR, ChannelStrip, SegmentedToggle, WaveformView,
@@ -73,6 +75,8 @@ class MixerWindow(QMainWindow):
         self.cache = StemCache()
         self.cache.clean_work()
         self.job: SplitJob | None = None
+        self.export_job: ExportJob | None = None
+        self._export_path: str | None = None
         self.current_key: str | None = None
         self._last_tick = time.perf_counter()
         self._spinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -217,6 +221,8 @@ class MixerWindow(QMainWindow):
         self.title_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.status_label = QLabel()
         self.status_label.setObjectName("status")
+        # long messages (e.g. an export path) must never widen the window
+        self.status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         col.addWidget(self.title_label)
         col.addWidget(self.status_label)
         self.progress = QProgressBar()
@@ -226,7 +232,11 @@ class MixerWindow(QMainWindow):
         self.cancel_btn = _button("", "danger")
         self.cancel_btn.clicked.connect(self._cancel_job)
         self.cancel_btn.hide()
+        self.reveal_btn = _button("", "ghost", icon="folder", icon_color=TEXT_DIM, icon_size=16)
+        self.reveal_btn.clicked.connect(self._reveal_export)
+        self.reveal_btn.hide()
         row.addLayout(col, 1)
+        row.addWidget(self.reveal_btn, 0, Qt.AlignVCenter)
         row.addWidget(self.progress, 0, Qt.AlignVCenter)
         row.addWidget(self.cancel_btn, 0, Qt.AlignVCenter)
         return row
@@ -371,6 +381,10 @@ class MixerWindow(QMainWindow):
         tr.addSpacing(42)                 # balances the stop button so play sits centred
         tr.addStretch(1)
         tr.addWidget(self.total_label)
+        tr.addSpacing(10)
+        self.export_btn = _button("", "ghost", icon="export", icon_color=TEXT, icon_size=16)
+        self.export_btn.clicked.connect(self.open_export)
+        tr.addWidget(self.export_btn)
         tl.addLayout(tr)
         return card
 
@@ -416,6 +430,9 @@ class MixerWindow(QMainWindow):
         self.back_btn.setToolTip(tr("back5"))
         self.fwd_btn.setToolTip(tr("fwd5"))
         self.play_btn.setToolTip(tr("play_pause"))
+        self.export_btn.setText(tr("export_btn"))
+        self.export_btn.setToolTip(tr("export_tip"))
+        self.reveal_btn.setText(tr("show_in_folder"))
         self.title_label.setText(self._title or tr("no_song"))
         self._render_status()
         self._update_key_ui()
@@ -788,6 +805,86 @@ class MixerWindow(QMainWindow):
         self._set_busy(False)
         self._refresh_recent()
 
+    # ================================================================= export
+    def _export_summary(self, gains, semitones: int) -> list[tuple[str, str]]:
+        names = []
+        if self.mode == SIMPLE:
+            if gains[VOCALS] == 0:
+                names.append(tr("vocals"))
+            if all(gains[k] == 0 for k in INST_STEMS):
+                names.append(tr("instrumental"))
+        else:
+            for idx, key in ((VOCALS, "vocals"), (DRUMS, "drums"), (BASS, "bass"), (OTHER, "other")):
+                if gains[idx] == 0:
+                    names.append(tr(key))
+        if gains[-1] == 0:
+            names.append(tr("master"))
+        return [
+            (tr("summary_mode"), tr("simple") if self.mode == SIMPLE else tr("four_stems")),
+            (tr("summary_key"), format_semitones(semitones) if semitones else tr("key_original")),
+            (tr("summary_muted"), ", ".join(names) or tr("summary_none")),
+        ]
+
+    def open_export(self) -> None:
+        track = self.engine.track
+        if track is None or self.export_job is not None:
+            return
+        gains = self.engine.target_gains()          # mode, faders and mutes, as heard
+        semitones = self.transposer.semitones
+        dialog = ExportDialog(
+            self,
+            name=default_export_name(self._title, vocals_silent=gains[VOCALS] == 0),
+            folder=str(self.settings.value("export/folder", "") or ""),
+            fmt=str(self.settings.value("export/format", "mp3")),
+            summary=self._export_summary(gains, semitones),
+        )
+        if dialog.exec() != QDialog.Accepted:
+            return
+        self.settings.setValue("export/folder", dialog.folder)
+        self.settings.setValue("export/format", dialog.fmt)
+        settings = ExportSettings(
+            stems=track, gains=gains.copy(), semitones=semitones, samplerate=self.engine.samplerate,
+            path=dialog.path, fmt=dialog.fmt,
+            shifted=self.transposer.cached(semitones) if semitones else None,
+            extra={"title": self._title},
+        )
+        job = ExportJob(settings, self)
+        job.progress.connect(self._on_export_progress)
+        job.succeeded.connect(self._on_export_done)
+        job.failed.connect(self._on_export_failed)
+        job.cancelled.connect(lambda: self._status_key("export_cancelled"))
+        job.finished.connect(self._on_export_finished)
+        self.export_job = job
+        self.export_btn.setEnabled(False)
+        self._status_key("exporting", pct=0)
+        job.start(QThread.LowPriority)
+
+    def _on_export_progress(self, value: float) -> None:
+        if self.job is None:                         # a running split owns the status line
+            self._status_key("exporting", pct=int(round(value * 100)))
+
+    def _on_export_done(self, path: str) -> None:
+        self._export_path = path
+        self._status_key("export_done", path=path)
+        self.reveal_btn.show()
+
+    def _on_export_failed(self, message: str) -> None:
+        self._status_key("export_failed_title", error=True)
+        box = QMessageBox(QMessageBox.Critical, tr("export_failed_title"), tr("export_failed", err=message),
+                          QMessageBox.Ok, self)
+        box.setStyleSheet(self.styleSheet())
+        box.exec()
+
+    def _on_export_finished(self) -> None:
+        job, self.export_job = self.export_job, None
+        if job is not None:
+            job.deleteLater()
+        self.export_btn.setEnabled(self.engine.has_track)
+
+    def _reveal_export(self) -> None:
+        if self._export_path:
+            reveal_in_folder(self._export_path)
+
     # ================================================================ helpers
     def _set_busy(self, busy: bool) -> None:
         self.progress.setVisible(busy)
@@ -801,6 +898,7 @@ class MixerWindow(QMainWindow):
     def _set_track_loaded(self, loaded: bool) -> None:
         for w in (self.play_btn, self.stop_btn, self.back_btn, self.fwd_btn):
             w.setEnabled(loaded)
+        self.export_btn.setEnabled(loaded and self.export_job is None)
         self._update_key_ui()
         if not loaded:
             self.total_label.setText("0:00")
@@ -808,11 +906,14 @@ class MixerWindow(QMainWindow):
 
     def _set_status(self, text: str, error: bool = False) -> None:
         """Show already-translated (or raw) text."""
+        self.reveal_btn.hide()
         self._status = ("text", text, {}, error)
         self._render_status()
 
     def _status_key(self, key: str, error: bool = False, **fields) -> None:
         """Show a translatable message (re-rendered when the language changes)."""
+        if key != "export_done":
+            self.reveal_btn.hide()
         self._status = ("key", key, fields, error)
         self._render_status()
 
@@ -820,7 +921,7 @@ class MixerWindow(QMainWindow):
         kind, value, fields, error = self._status
         text = tr(value, **fields) if kind == "key" else value
         self.status_label.setText(text)
-        self.status_label.setToolTip(text if error else "")
+        self.status_label.setToolTip(text if error or value == "export_done" else "")
         self.status_label.setProperty("error", error)
         self._repolish(self.status_label)
 
@@ -846,6 +947,9 @@ class MixerWindow(QMainWindow):
             self.job.cancel()
             self.job.wait(5000)
         self.meter_timer.stop()
+        if self.export_job is not None:
+            self.export_job.cancel()
+            self.export_job.wait(10000)
         self.transposer.shutdown()
         self.engine.close()
         if self.updater.isRunning():

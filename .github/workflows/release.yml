@@ -86,7 +86,7 @@ jobs:
       - name: Smoke test imports
         env:
           QT_QPA_PLATFORM: offscreen
-        run: python -c "import config, updater, splitter, ui.widgets; import demucs.apply, demucs.pretrained, yt_dlp, imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())"
+        run: python -c "import config, updater, splitter, exporter, ui.widgets, ui.export_dialog; import demucs.apply, demucs.pretrained, yt_dlp, imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())"
 
       - name: Build with PyInstaller
         run: pyinstaller --noconfirm --clean build.spec
